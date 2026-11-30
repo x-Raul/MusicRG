@@ -7,7 +7,9 @@
 //!   solo acelera los temporizadores *de MusicRG*. Además, Windows 11 ignora
 //!   la petición de un proceso sin ventanas visibles, y MusicRG vive en la
 //!   bandeja; por eso se le dice que no la ignore (`ProcessPowerThrottling`).
-//!   Windows la suelta sola si la app se cierra.
+//!   Aun así Windows 11 se la quita a ratos a un proceso con ventanas, así
+//!   que la sostiene un ayudante sin ventanas (`helper_main`), que además la
+//!   vuelve a pedir si se pierde y se cierra cuando se cierra MusicRG.
 //! - **El modo global** (`global`): el valor de registro
 //!   `GlobalTimerResolutionRequests = 1` devuelve el comportamiento antiguo,
 //!   en el que la petición vale para todo el sistema (juegos incluidos). Es
@@ -61,18 +63,20 @@ fn global_from(value: Option<u32>, written_since_boot: bool) -> Global {
 
 #[cfg(windows)]
 mod imp {
+    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     use windows::core::{w, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, WAIT_TIMEOUT};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
         RRF_RT_REG_DWORD,
     };
     use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount64};
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, ProcessPowerThrottling, SetProcessInformation, WaitForSingleObject,
-        INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, ProcessPowerThrottling, SetProcessInformation,
+        WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         PROCESS_POWER_THROTTLING_STATE,
     };
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -88,6 +92,10 @@ mod imp {
 
     /// ¿Tiene MusicRG su petición puesta?
     static ON: AtomicBool = AtomicBool::new(false);
+    /// El proceso ayudante que sostiene la petición (ver `helper_main`).
+    static HELPER: Mutex<Option<Child>> = Mutex::new(None);
+    /// Argumento con el que MusicRG se lanza a sí misma como ayudante.
+    const HELPER_ARG: &str = "--timer-helper";
 
     pub fn query() -> Option<Res> {
         let (mut min, mut max, mut cur) = (0u32, 0u32, 0u32);
@@ -100,22 +108,74 @@ mod imp {
         ON.load(Ordering::Relaxed)
     }
 
+    /// Pide o suelta los 0,5 ms. La petición no la hace este proceso sino un
+    /// ayudante sin ventanas (`musicrg.exe --timer-helper <pid>`): Windows 11
+    /// quita la petición a un proceso con ventanas que no están a la vista,
+    /// incluso con la excepción de `honor_when_hidden` puesta (medido: varias
+    /// caídas a 1 ms por minuto). A un proceso sin ventanas no se la quita.
     pub fn set(on: bool) {
         if ON.swap(on, Ordering::SeqCst) == on {
             return; // ya está como se pide
         }
-        let Some(res) = query() else {
-            ON.store(false, Ordering::SeqCst);
-            return;
-        };
-        honor_when_hidden(on);
-        let mut cur = 0u32;
-        // SAFETY: `cur` es local. Pedir o soltar solo afecta a este proceso.
-        let st = unsafe { NtSetTimerResolution(res.max, u8::from(on), &raw mut cur) };
-        if on && st < 0 {
-            ON.store(false, Ordering::SeqCst);
-            honor_when_hidden(false);
+        let mut helper = crate::lock::lock(&HELPER);
+        if let Some(mut child) = helper.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        if !on {
+            return;
+        }
+        match spawn_helper() {
+            Ok(child) => *helper = Some(child),
+            Err(_) => ON.store(false, Ordering::SeqCst),
+        }
+    }
+
+    fn spawn_helper() -> std::io::Result<Child> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if query().is_none() {
+            return Err(std::io::Error::other("sin temporizador"));
+        }
+        Command::new(std::env::current_exe()?)
+            .arg(HELPER_ARG)
+            .arg(std::process::id().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    }
+
+    /// Si este proceso se lanzó como ayudante, hace su trabajo y devuelve
+    /// `true` (el llamador sale sin arrancar nada más: ni ventanas, ni Tauri,
+    /// ni el aviso de instancia única). Pide el intervalo más fino y lo
+    /// sostiene hasta que MusicRG (`<pid>`) termine; cada segundo comprueba
+    /// que sigue en vigor y, si no, lo vuelve a pedir.
+    pub fn helper_main() -> bool {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() != Some(HELPER_ARG) {
+            return false;
+        }
+        let Some(pid) = args.next().and_then(|p| p.parse::<u32>().ok()) else { return true };
+        // SAFETY: solo se pide poder esperar al proceso; se cierra al final.
+        let Ok(parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return true };
+        let Some(res) = query() else { return true };
+        honor_when_hidden(true);
+        let mut cur = 0u32;
+        // SAFETY: `cur` es local; la petición es de este proceso y Windows la
+        // suelta sola cuando termina.
+        unsafe { NtSetTimerResolution(res.max, 1, &raw mut cur) };
+        // SAFETY: `parent` es un handle válido abierto arriba.
+        while unsafe { WaitForSingleObject(parent, super::GUARD_MS) } == WAIT_TIMEOUT {
+            if query().is_some_and(|r| super::lost(r.cur, res.max)) {
+                // SAFETY: como arriba.
+                unsafe {
+                    NtSetTimerResolution(res.max, 0, &raw mut cur);
+                    NtSetTimerResolution(res.max, 1, &raw mut cur);
+                }
+            }
+        }
+        // SAFETY: el handle se abrió arriba y no se usa después.
+        let _ = unsafe { CloseHandle(parent) };
+        true
     }
 
     /// Windows 11 ignora la petición de un proceso sin ventanas a la vista
@@ -237,6 +297,9 @@ mod imp {
         false
     }
     pub fn set(_: bool) {}
+    pub fn helper_main() -> bool {
+        false
+    }
     pub fn global() -> Global {
         Global::Off
     }
@@ -245,45 +308,37 @@ mod imp {
     }
 }
 
-pub use imp::{active, global, query, set, set_global};
-
-use std::sync::atomic::{AtomicU8, Ordering};
+pub use imp::{active, global, helper_main, query, set, set_global};
 
 use crate::settings::TimerMode;
 
-/// Modo actual, como número (0 = Off, 1 = Auto, 2 = Always).
-static MODE: AtomicU8 = AtomicU8::new(0);
-/// Cada cuánto mira el modo Auto si hay algo a pantalla completa.
-const WATCH: std::time::Duration = std::time::Duration::from_secs(2);
+/// Cada cuánto comprueba el ayudante que la petición sigue en vigor (ms).
+#[cfg(windows)]
+const GUARD_MS: u32 = 1000;
 
-/// Aplica un modo. En Auto se lanza un hilo que, cada 2 s, mira si hay
-/// algo a pantalla completa (lo mismo que esconde el widget) y pide o suelta
-/// los 0,5 ms; el hilo termina en cuanto el modo deja de ser Auto.
+/// ¿Se perdió la petición? El sistema debería estar en `max` (o casi: hay
+/// equipos que dan 0,4997 ms en vez de 0,5000).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lost(cur: u32, max: u32) -> bool {
+    cur > max + 50
+}
+
+/// Aplica un modo.
 pub fn set_mode(mode: TimerMode) {
-    let n = mode as u8;
-    let old = MODE.swap(n, Ordering::SeqCst);
-    match mode {
-        TimerMode::Off => set(false),
-        TimerMode::Always => set(true),
-        TimerMode::Auto => {
-            set(crate::overlay::game_running());
-            if old != n {
-                let _ = std::thread::Builder::new().name("rg-gamewatch".into()).spawn(|| {
-                    while MODE.load(Ordering::SeqCst) == TimerMode::Auto as u8 {
-                        std::thread::sleep(WATCH);
-                        if MODE.load(Ordering::SeqCst) == TimerMode::Auto as u8 {
-                            set(crate::overlay::game_running());
-                        }
-                    }
-                });
-            }
-        }
-    }
+    set(mode == TimerMode::Always);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{global_from, ms, Global};
+    use super::{global_from, lost, ms, Global};
+
+    #[test]
+    fn lost_request() {
+        assert!(!lost(5000, 5000));
+        assert!(!lost(4997, 5000));
+        assert!(lost(10_000, 5000));
+        assert!(lost(156_250, 5000));
+    }
 
     #[test]
     fn units_to_ms() {
@@ -302,8 +357,11 @@ mod tests {
         assert!(Global::OnAfterRestart.wanted() && !Global::OffAfterRestart.wanted());
     }
 
-    /// Con la petición puesta, el sistema baja al intervalo más fino.
+    /// Con la petición puesta, el sistema baja al intervalo más fino. Necesita
+    /// el ejecutable de la app (el ayudante es `musicrg.exe --timer-helper`),
+    /// no el de los tests: se prueba con la app instalada.
     #[test]
+    #[ignore = "el ayudante es el exe de la app, no el de los tests"]
     fn request_reaches_maximum() {
         let Some(res) = super::query() else { return };
         super::set(true);

@@ -15,19 +15,16 @@ pub enum TimerMode {
     /// Nunca: lo que decida Windows.
     #[default]
     Off,
-    /// Solo mientras hay un juego (o algo) a pantalla completa.
-    Auto,
     /// Siempre que MusicRG esté abierta.
     Always,
 }
 
 impl TimerMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Always];
+    pub const ALL: [Self; 2] = [Self::Off, Self::Always];
 
     fn key(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Auto => "auto",
             Self::Always => "always",
         }
     }
@@ -171,6 +168,8 @@ fn from_json(v: &Value) -> Settings {
     let flag = |key: &str, default: bool| v[key].as_bool().unwrap_or(default);
     // Antes era una casilla (`timer_resolution`): marcada equivale a "siempre".
     let timer = match v["timer_mode"].as_str() {
+        // El modo "auto" ya no existe: quien lo tenía lo quería encendido.
+        Some("auto") => TimerMode::Always,
         Some(s) => TimerMode::ALL.into_iter().find(|m| m.key() == s).unwrap_or(d.timer),
         None if v["timer_resolution"].as_bool() == Some(true) => TimerMode::Always,
         None => d.timer,
@@ -278,7 +277,7 @@ mod tests {
         assert!(
             !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top && !s.free_idle
         );
-        assert_eq!(s.timer, TimerMode::Auto);
+        assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
     }
 

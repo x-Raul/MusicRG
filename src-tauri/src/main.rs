@@ -125,6 +125,11 @@ fn window_ctl(window: WebviewWindow, action: String) -> bool {
 }
 
 fn main() {
+    // `musicrg.exe --timer-helper <pid>`: el ayudante sin ventanas que sostiene
+    // los 0,5 ms (ver `timer`). No arranca nada más.
+    if timer::helper_main() {
+        return;
+    }
     // Solo en desarrollo: MUSICRG_OSD_DEMO=1 alterna el aviso de Bloq Mayús
     // cada pocos segundos y deja convivir con la MusicRG instalada.
     let osd_demo = cfg!(debug_assertions) && std::env::var_os("MUSICRG_OSD_DEMO").is_some();

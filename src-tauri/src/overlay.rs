@@ -696,15 +696,6 @@ unsafe fn fullscreen_busy(taskbar: HWND) -> bool {
     covers && !above(taskbar, fg)
 }
 
-/// ¿Hay un juego (o algo) a pantalla completa en el monitor de la barra de
-/// tareas? Para el modo Auto del timer. Solo consulta Win32: vale desde
-/// cualquier hilo.
-pub fn game_running() -> bool {
-    // SAFETY: consultas de solo lectura sobre ventanas; si alguna ya no
-    // existe, la llamada falla y cuenta como "no".
-    unsafe { taskbar().is_some_and(|tb| fullscreen_busy(tb.hwnd)) }
-}
-
 /// ¿`a` está por encima de `b` en el orden Z?
 unsafe fn above(a: HWND, b: HWND) -> bool {
     let mut cur = b;
@@ -1087,11 +1078,11 @@ impl Widget {
 // El texto y el grillete no cambian de color; la pastilla de abajo sí.
 // Solo se redibuja mientras algo se mueve; en la pausa el hilo duerme.
 
-const OSD_POP: f32 = 0.34; // entrada de la tarjeta
-const OSD_LOCK_DELAY: f32 = 0.10; // el candado empieza cuando la tarjeta ya se ve
-const OSD_LOCK: f32 = 0.55; // animación del candado
-const OSD_HOLD: f32 = 1.1; // quieto en pantalla
-const OSD_OUT: f32 = 0.22; // salida
+const OSD_POP: f32 = 0.20; // entrada de la tarjeta
+const OSD_LOCK_DELAY: f32 = 0.05; // el candado empieza cuando la tarjeta ya se ve
+const OSD_LOCK: f32 = 0.32; // animación del candado
+const OSD_HOLD: f32 = 0.8; // quieto en pantalla
+const OSD_OUT: f32 = 0.14; // salida
 const OSD_SHOWN: f32 = OSD_LOCK_DELAY + OSD_LOCK + OSD_HOLD;
 
 // Candado en unidades propias (caja de ~16 × 16, origen en el centro).

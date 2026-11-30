@@ -32,6 +32,7 @@ Además trae un **widget sobre la barra de tareas** con la canción que suena y 
 - [Datos que guarda en tu PC](#datos-que-guarda-en-tu-pc)
 - [Problemas frecuentes](#problemas-frecuentes)
 - [Limitaciones](#limitaciones)
+- [Licencia](#licencia)
 
 ---
 
@@ -102,7 +103,7 @@ Si choca con algo de tu barra, puedes moverlo a mano en `%APPDATA%\MusicRG\setti
 
 ### Aviso de Bloq Mayús
 
-Al pulsar Bloq Mayús aparece, encima de la barra de tareas, un aviso con un candado animado durante unos dos segundos:
+Al pulsar Bloq Mayús aparece, encima de la barra de tareas, un aviso con un candado animado durante algo más de un segundo:
 
 - La tarjeta entra creciendo con un pequeño rebote y sale encogiéndose y desvaneciéndose.
 - **"Caps Lock on"**: el grillete abierto gira, baja y encaja con un "clic". El candado y la pastilla de abajo pasan al color de acento.
@@ -131,7 +132,7 @@ Clic derecho en la bandeja → **Settings…**. Arriba está lo principal, **Per
 
 En **Performance** hay un dial con la resolución del temporizador de Windows que hay ahora mismo (escala en octavas, de 16 ms a 0,5 ms), con la mínima y la máxima que admite el equipo:
 
-- **Timer resolution 0.5 ms** pide a Windows el intervalo más fino (lo mismo que el botón *Maximum* de herramientas como *Set Timer Resolution*). Tiene tres modos: **Off** (lo que decida Windows), **Auto** (solo mientras hay un juego o algo a pantalla completa; lo mira cada 2 s con la misma comprobación que esconde el widget) y **Always**. MusicRG lo pide aunque esté solo en la bandeja, y Windows lo suelta al cerrar la app. Gasta algo más de energía.
+- **Timer resolution 0.5 ms** pide a Windows el intervalo más fino (lo mismo que el botón *Maximum* de herramientas como *Set Timer Resolution*). Dos modos: **Off** (lo que decida Windows) y **Always**. MusicRG lo pide aunque esté solo en la bandeja o con la ventana de ajustes cerrada; como Windows 11 a veces deja de aplicarlo sin avisar, un vigía comprueba cada segundo que el sistema sigue en 0,5 ms y, si no, lo vuelve a pedir. Windows lo suelta al cerrar la app. Gasta algo más de energía.
 - **Free memory when idle** (activado por defecto): con la ventana del reproductor cerrada y nada sonando durante 30 minutos, MusicRG destruye el WebView2 entero, que son unos 100 MB y varios procesos. Al abrirlo desde la bandeja se vuelve a cargar en unos segundos. Si algo suena (en MusicRG o en otra app), no se descarga.
 - **Apply to games** escribe `GlobalTimerResolutionRequests = 1` en `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel` (pide permiso de administrador). Desde Windows 10 2004 la resolución es por proceso: sin este valor, los 0,5 ms solo valen para MusicRG y no para los juegos. Con él, la petición vale para todo el sistema. Necesita reiniciar Windows, y la ventana avisa mientras tanto. Desactivarlo deja el valor a 0.
 
@@ -463,3 +464,9 @@ Es a propósito: solo hay una instancia y la que estaba abierta pasa al frente.
 - El widget sale solo en la barra de tareas principal (no en la de otros monitores).
 - En Windows 10 (antes de la build 20348) las barras siguen todo el audio del PC, no solo a MusicRG, porque no existe la captura por proceso.
 - El control multimedia de Windows (el panel de volumen) sigue mostrando la app como `msedgewebview2.exe`: el nombre lo decide WebView2.
+
+## Licencia
+
+© 2026 Raúl González. Todos los derechos reservados.
+
+Puedes ver el código e instalar y usar las versiones oficiales para uso personal, pero no copiarlo, modificarlo ni redistribuirlo sin permiso. Los términos completos están en [LICENSE](LICENSE).

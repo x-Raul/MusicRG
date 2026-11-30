@@ -315,7 +315,7 @@ const PICKS: [Pick; 3] = [Pick::Timer, Pick::Player, Pick::Screen];
 impl Pick {
     fn labels(self) -> &'static [&'static str] {
         match self {
-            Self::Timer => &["Off", "Auto", "Always"],
+            Self::Timer => &["Off", "Always"],
             Self::Player => &["Apple", "Spotify", "YT Music", "Custom", "Off"],
             Self::Screen => &["Off", "5 min", "10 min", "15 min", "30 min", "60 min"],
         }
@@ -1689,8 +1689,7 @@ impl Ui {
     fn choice_note(&self, pick: Pick, cur: usize) -> String {
         match (pick, cur) {
             (Pick::Timer, 0) => "Windows decides (up to 15.6 ms)".into(),
-            (Pick::Timer, 1) => "0.5 ms only while a game is full screen".into(),
-            (Pick::Timer, _) => "0.5 ms all the time, a little more power".into(),
+            (Pick::Timer, _) => "0.5 ms all the time, even with this window closed".into(),
             (Pick::Player, CUSTOM) => "Any https:// music site; type it below".into(),
             (Pick::Player, 4) => "No player: no browser processes at all".into(),
             (Pick::Player, _) => "The player reloads when you change it".into(),
