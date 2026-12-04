@@ -40,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::settings::{self, Player, Settings, TimerMode, SCREEN_MINUTES};
+use crate::settings::{self, Player, Settings, TaskbarStyle, TimerMode, SCREEN_MINUTES};
 use crate::timer::{self, Global, Res};
 
 /// Lo que se puede cambiar desde la ventana.
@@ -68,6 +68,7 @@ pub enum Change {
     CustomUrl(String),
     /// "Screen care": encendido y minutos sin actividad.
     ScreenCare(bool, u32),
+    Taskbar(TaskbarStyle),
 }
 
 /// Valores que la ventana enseña (los da quien la abre).
@@ -157,6 +158,11 @@ fn rgb(hex: u32) -> D2D1_COLOR_F {
     }
 }
 
+/// Color con transparencia `a` (0 = nada, 1 = opaco).
+fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a, ..rgb(hex) }
+}
+
 fn mix(a: u32, b: u32, k: f32) -> D2D1_COLOR_F {
     lerp(rgb(a), rgb(b), k)
 }
@@ -232,6 +238,9 @@ const IC_MEMORY: &[Sh] = &[
     L(9.5, 11.5, 9.5, 13.5),
     L(12.5, 11.5, 12.5, 13.5),
 ];
+/// Pantalla con la barra de abajo a trazos: la barra que deja ver el fondo.
+const IC_CLEAR_TASKBAR: &[Sh] =
+    &[R(1.5, 2.5, 14.5, 13.5), L(3.0, 11.0, 5.0, 11.0), L(7.0, 11.0, 9.0, 11.0), L(11.0, 11.0, 13.0, 11.0)];
 /// Monitor con su pie y una media luna: la pantalla que se duerme.
 const IC_SCREEN: &[Sh] = &[
     R(1.5, 2.5, 14.5, 11.5),
@@ -250,38 +259,92 @@ const IC_MUSIC: &[Sh] = &[
 // ---------------------------------------------------------------------------
 // Contenido y medidas (en DIP: 1 = 1 px a escala 100 %)
 
+// Dos medidas mandan en todo: `PAD` (20) es el margen de fuera, de la
+// ventana a lo primero que se ve (placas y rótulos), igual en los cuatro
+// lados; `INSET` (16) el de dentro, del borde de la placa a su contenido
+// (iconos, dial, interruptores y selectores), igual a izquierda y derecha.
+// Se mide a la tinta: lo que cuenta es dónde empieza el trazo, no la caja.
 const W: f32 = 460.0;
 const PAD: f32 = 20.0;
-/// Margen de arriba: sin título (ya lo dice la barra de la ventana).
-const HEADER: f32 = 4.0;
+const INSET: f32 = 16.0;
+/// Margen de arriba: sin título (ya lo dice la barra de la ventana). La tinta
+/// del rótulo de una sección empieza 11 px por debajo de su fila: así la de
+/// "PERFORMANCE" queda a `PAD` de la barra, como de los lados.
+const HEADER: f32 = PAD - 11.0;
+/// Las mayúsculas del rótulo de sección empiezan ~1 px a la derecha de donde
+/// se dibuja el texto: así su tinta cae en el borde de la placa.
+const SECTION_X: f32 = PAD - 1.0;
 const SECTION: f32 = 28.0;
 const ROW: f32 = 48.0;
-const GAUGE: f32 = 124.0;
+/// Radio del dial y margen de su placa a cada lado (placa = 2 * (r + m)).
+/// El radio cuadra la columna con el panel de System: la regla de "Advanced
+/// settings" cae justo a la altura del pie de ese panel.
+const DIAL_R: f32 = 55.0;
+const DIAL_M: f32 = 8.0;
+/// El dial va en una placa cuadrada con `INSET` a la izquierda, arriba y abajo.
+const GAUGE: f32 = 2.0 * (DIAL_R + DIAL_M + INSET);
 const GAP: f32 = 10.0;
-/// "Advanced settings": una regla fina con el rótulo en medio, sin placa.
-const EXPANDER: f32 = 30.0;
-/// "Where settings are saved": un enlace pequeño, sin placa.
-const LINK: f32 = 24.0;
-const NOTE: f32 = 22.0;
-const BOTTOM: f32 = 14.0;
+/// "Advanced settings": una regla fina con el rótulo en medio, sin placa,
+/// pegada a la placa de encima, como el pie de la ventana es reflejo de su
+/// cabecera. El rótulo mancha de `mid - 5` a `mid + 6`: con la regla a
+/// `EXPANDER / 2` de la placa, su tinta queda a 9 px de ella (lo mismo que la
+/// de "PERFORMANCE" de la suya) y, con `BOTTOM`, a `PAD` del pie.
+const EXPANDER: f32 = 28.0;
+/// "Where settings are saved": un enlace pequeño, sin placa, colocado igual.
+const LINK: f32 = 28.0;
+/// La ruta de los ajustes: su tinta llega hasta la fila `t + 17`.
+const NOTE: f32 = PAD + 18.0 - BOTTOM;
+/// Bajo el último rótulo (tinta hasta `mid + 6`) quedan `PAD` filas libres.
+const BOTTOM: f32 = PAD + 7.0 - EXPANDER / 2.0;
 const ICON: f32 = 20.0;
-const TEXT_X: f32 = PAD + 16.0 + ICON + 14.0;
+/// Los iconos llenos (de 1,5 a 14,5 en su rejilla de 16) empiezan a pintar
+/// ~1 px dentro de su caja: así su trazo cae en la línea de `INSET`, como el
+/// dial, los selectores y las divisorias.
+const ICON_X: f32 = PAD + INSET - 1.0;
+/// Del icono al texto, lo mismo que del borde de la placa al icono.
+const TEXT_X: f32 = PAD + INSET + ICON + 14.0;
+/// Borde derecho del contenido de una placa (interruptores, selectores...).
+const RIGHT_X: f32 = W - PAD - INSET;
 const SW_W: f32 = 44.0;
 const SW_H: f32 = 20.0;
-/// Fila con selector de varias opciones (texto arriba, segmentos debajo).
-const CHOICE: f32 = 78.0;
+/// Fila con selector de varias opciones (texto arriba, segmentos debajo, de
+/// lado a lado de la placa). Del canto de la fila al texto y del selector al
+/// canto siguiente queda lo mismo (~11 px).
+const CHOICE: f32 = 82.0;
 const SEG_H: f32 = 26.0;
 /// Fila con el campo de la dirección propia.
-const FIELD: f32 = 52.0;
+const FIELD: f32 = 56.0;
 const FIELD_H: f32 = 28.0;
+/// La barra lateral de "System" va centrada en el margen derecho de la
+/// columna principal: a la derecha queda el mismo margen que a la izquierda.
+const RAIL_X: f32 = W - PAD / 2.0;
+/// El panel de System empieza donde acaba la placa principal: entre las dos
+/// placas queda un margen (`PAD`), con la barra justo en medio. Sus filas
+/// miden lo mismo que las de la columna principal, y su placa acaba donde la
+/// barra: a `PAD` del pie de la ventana, que no crece al abrirlo.
+const SIDE_X: f32 = W - PAD;
 
 /// Partes que se pliegan: empiezan cerradas cada vez que se abre la ventana.
+/// `Advanced` (hacia abajo) y `System` (hacia el lado) no se abren a la vez:
+/// así la ventana nunca crece en las dos direcciones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fold {
-    /// Widget y System, bajo "Advanced settings".
+    /// Player y Widget, bajo "Advanced settings".
     Advanced,
     /// Dónde se guardan los ajustes.
     Saved,
+    /// System, en un panel a la derecha que abre la barra lateral.
+    System,
+}
+
+/// En qué columna va un elemento.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Col {
+    Main,
+    /// La barra vertical que abre el panel de System.
+    Rail,
+    /// El panel de System.
+    Side,
 }
 
 enum Item {
@@ -308,9 +371,11 @@ enum Pick {
     Player,
     /// "Screen care": apagado o minutos.
     Screen,
+    /// Fondo de la barra de tareas de Windows.
+    Taskbar,
 }
 
-const PICKS: [Pick; 3] = [Pick::Timer, Pick::Player, Pick::Screen];
+const PICKS: [Pick; 4] = [Pick::Timer, Pick::Player, Pick::Screen, Pick::Taskbar];
 
 impl Pick {
     fn labels(self) -> &'static [&'static str] {
@@ -318,6 +383,7 @@ impl Pick {
             Self::Timer => &["Off", "Always"],
             Self::Player => &["Apple", "Spotify", "YT Music", "Custom", "Off"],
             Self::Screen => &["Off", "5 min", "10 min", "15 min", "30 min", "60 min"],
+            Self::Taskbar => &["Windows", "Clear", "Blur"],
         }
     }
 }
@@ -337,23 +403,28 @@ const ITEMS: &[Item] = &[
     Item::Toggle(Key::Widget, "Taskbar widget", IC_WIDGET),
     Item::Toggle(Key::Others, "Show other apps", IC_OTHERS),
     Item::Toggle(Key::Flat, "Flat audio bars", IC_FLAT),
+    Item::Expander(Fold::Saved, "Where settings are saved"),
+    Item::Note,
+    // Barra lateral y, tras ella, el panel de System.
+    Item::Expander(Fold::System, "System"),
     Item::Section("SYSTEM"),
     Item::Toggle(Key::Caps, "Caps Lock toast", IC_CAPS),
+    Item::Choice(Pick::Taskbar, "Taskbar background", IC_CLEAR_TASKBAR),
     Item::Toggle(Key::KeepAwake, "Keep PC awake", IC_AWAKE),
     Item::Choice(Pick::Screen, "Screen care", IC_SCREEN),
     Item::Toggle(Key::Autostart, "Start with Windows", IC_START),
-    Item::Expander(Fold::Saved, "Where settings are saved"),
-    Item::Note,
 ];
 
 /// Cuántos interruptores hay (para las animaciones).
 const TOGGLES: usize = 8;
 
-/// Qué está desplegado.
+/// Qué está desplegado. Cada campo es un plegable independiente.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Open {
     advanced: bool,
     saved: bool,
+    system: bool,
     /// El servicio elegido es "Custom" (se ve el campo de la dirección).
     custom: bool,
 }
@@ -363,46 +434,90 @@ impl Open {
         match f {
             Fold::Advanced => self.advanced,
             Fold::Saved => self.saved,
+            Fold::System => self.system,
         }
     }
 }
 
-/// ¿Se ve el elemento `idx`? Los plegables, siempre; lo que va tras uno
-/// (hasta el siguiente) solo si está abierto.
+/// Plegable al que pertenece el elemento `idx` (el último antes de él).
+fn fold_of(idx: usize) -> Option<Fold> {
+    ITEMS[..idx].iter().rev().find_map(|it| if let Item::Expander(f, _) = it { Some(*f) } else { None })
+}
+
+fn column(idx: usize) -> Col {
+    match (&ITEMS[idx], fold_of(idx)) {
+        (Item::Expander(Fold::System, _), _) => Col::Rail,
+        (_, Some(Fold::System)) => Col::Side,
+        _ => Col::Main,
+    }
+}
+
+/// Dónde empieza la columna del elemento `idx` (DIP).
+fn col_x(idx: usize) -> f32 {
+    match column(idx) {
+        Col::Main => 0.0,
+        Col::Rail => W - PAD,
+        Col::Side => SIDE_X,
+    }
+}
+
+/// Ancho del contenido: la columna principal (con la barra en su margen) y,
+/// abierto, el panel.
+fn content_w(open: Open) -> f32 {
+    if open.system {
+        SIDE_X + W
+    } else {
+        W
+    }
+}
+
+/// ¿Se ve el elemento `idx`? "Advanced settings" y la barra de System,
+/// siempre; lo demás, si su plegable está abierto ("Where settings are
+/// saved" va dentro de "Advanced settings").
 fn visible(idx: usize, open: Open) -> bool {
-    // "Advanced settings" siempre; los demás plegables, solo con él abierto.
-    if matches!(ITEMS[idx], Item::Expander(Fold::Advanced, _)) {
-        return true;
+    match ITEMS[idx] {
+        Item::Expander(Fold::Advanced | Fold::System, _) => return true,
+        Item::Expander(Fold::Saved, _) => return open.advanced,
+        Item::UrlField if !open.custom => return false,
+        _ => {}
     }
-    if matches!(ITEMS[idx], Item::Expander(..)) {
-        return open.advanced;
+    match fold_of(idx) {
+        None => true,
+        Some(Fold::Advanced) => open.advanced,
+        Some(Fold::Saved) => open.advanced && open.saved,
+        Some(Fold::System) => open.system,
     }
-    if matches!(ITEMS[idx], Item::UrlField) && !open.custom {
-        return false;
-    }
-    let fold = ITEMS[..idx].iter().rev().find_map(|it| if let Item::Expander(f, _) = it { Some(*f) } else { None });
-    // Los plegables van todos dentro de "Advanced settings".
-    fold.is_none_or(|f| open.get(f) && (f == Fold::Advanced || open.advanced))
 }
 
 /// Posición vertical de cada elemento: (arriba, abajo); los ocultos miden 0.
-/// Devuelve también el alto total.
+/// La columna principal y el panel lateral se apilan cada uno por su lado.
+/// La barra lateral mide siempre lo mismo: el alto de Performance, abra lo
+/// que se abra. Devuelve también el alto total.
 fn layout(open: Open) -> (Vec<(f32, f32)>, f32) {
-    let mut y = HEADER;
+    let (mut main_y, mut side_y) = (HEADER, HEADER);
     let mut out = Vec::with_capacity(ITEMS.len());
     for (i, it) in ITEMS.iter().enumerate() {
+        let y = match column(i) {
+            Col::Main => &mut main_y,
+            Col::Side => &mut side_y,
+            Col::Rail => {
+                out.push((HEADER, HEADER));
+                continue;
+            }
+        };
         if !visible(i, open) {
-            out.push((y, y));
+            out.push((*y, *y));
             continue;
         }
         let h = match it {
             Item::Section(_) | Item::Expander(..) => {
-                if i > 0 {
-                    y += GAP;
+                // Los plegables van pegados a la placa de encima.
+                if *y > HEADER && !matches!(it, Item::Expander(..)) {
+                    *y += GAP;
                 }
                 match it {
-                    Item::Expander(Fold::Advanced, _) => EXPANDER,
                     Item::Expander(Fold::Saved, _) => LINK,
+                    Item::Expander(..) => EXPANDER,
                     _ => SECTION,
                 }
             }
@@ -412,10 +527,26 @@ fn layout(open: Open) -> (Vec<(f32, f32)>, f32) {
             Item::Choice(..) => CHOICE,
             Item::UrlField => FIELD,
         };
-        out.push((y, y + h));
-        y += h;
+        out.push((*y, *y + h));
+        *y += h;
     }
-    (out, y + BOTTOM)
+    let total = main_y.max(if open.system { side_y } else { 0.0 }) + BOTTOM;
+    // De línea a línea: de la regla de "PERFORMANCE" (arriba) a la de
+    // "Advanced settings" (abajo), que siempre se ven.
+    let rail = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::System, _)));
+    let adv = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Advanced, _)));
+    if let (Some(rail), Some(adv)) = (rail, adv) {
+        let top = section_rule_y(out[0].1);
+        let bottom = f32::midpoint(out[adv].0, out[adv].1).round() + 0.5;
+        out[rail] = (top, bottom);
+    }
+    (out, total)
+}
+
+/// Altura de la regla que sale del rótulo de una sección cuyo `b` es el
+/// pie de su fila (la misma que pinta `paint_section`).
+fn section_rule_y(b: f32) -> f32 {
+    (b - 21.0 + 8.0).round() + 0.5
 }
 
 /// ¿Se puede pulsar (interruptor, selector o plegable)?
@@ -429,8 +560,9 @@ fn in_plate(it: &Item) -> bool {
 }
 
 /// Caja del selector de una fila que empieza en `t`: (izq, arriba, der, abajo).
+/// Va de lado a lado de la placa, con `INSET` a cada lado.
 fn seg_box(t: f32) -> (f32, f32, f32, f32) {
-    (TEXT_X, t + 45.0, W - PAD - 16.0, t + 45.0 + SEG_H)
+    (PAD + INSET, t + 45.0, RIGHT_X, t + 45.0 + SEG_H)
 }
 
 /// Segmento bajo `x` en un selector de `n` opciones.
@@ -439,9 +571,10 @@ fn seg_at(x: f32, n: usize) -> Option<usize> {
     (l..r).contains(&x).then(|| (((x - l) / ((r - l) / n as f32)) as usize).min(n - 1))
 }
 
-/// Caja del campo de texto de una fila que empieza en `t`.
+/// Caja del campo de texto de una fila que empieza en `t`: justo debajo del
+/// selector de servicio y del mismo ancho.
 fn field_box(t: f32) -> (f32, f32, f32, f32) {
-    (TEXT_X, t + 4.0, W - PAD - 16.0, t + 4.0 + FIELD_H)
+    (PAD + INSET, t, RIGHT_X, t + FIELD_H)
 }
 
 /// Posición del interruptor `idx` entre los interruptores (para `anim`).
@@ -484,9 +617,9 @@ struct Fmts {
     title: IDWriteTextFormat,
     sub: IDWriteTextFormat,
     section: IDWriteTextFormat,
-    big: IDWriteTextFormat,
+    /// Rótulos grabados en mayúsculas del instrumento (9 px).
+    cap: IDWriteTextFormat,
     unit: IDWriteTextFormat,
-    small: IDWriteTextFormat,
     small_r: IDWriteTextFormat,
     tiny: IDWriteTextFormat,
     /// Texto de los segmentos, centrado.
@@ -501,6 +634,8 @@ struct Ui {
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     square: ID2D1StrokeStyle,
+    /// Puntas y esquinas redondas: arcos del dial y segmentos de la pantalla.
+    round: ID2D1StrokeStyle,
     fmts: Fmts,
     dpi: u32,
     rows: Vec<(f32, f32)>,
@@ -515,16 +650,16 @@ struct Ui {
     /// Ángulo actual de la aguja (radianes).
     needle: f32,
     /// Por plegable (`Fold as usize`): 0 = plegado, 1 = abierto (gira la flecha).
-    fold_anim: [f32; 2],
+    fold_anim: [f32; FOLDS.len()],
     /// Por plegable: 0 = en reposo, 1 = ratón o foco encima (la línea se
     /// enciende y corre).
-    glow: [f32; 2],
+    glow: [f32; FOLDS.len()],
     /// Por interruptor: 0 = en reposo, 1 = ratón encima.
     sw_hover: [f32; TOGGLES],
     /// Por selector (`Pick as usize`): posición del carro, en segmentos.
-    seg_pos: [f32; 3],
+    seg_pos: [f32; PICKS.len()],
     /// Por selector: 0 = en "Off", 1 = encendido (testigo del carro).
-    seg_lit: [f32; 3],
+    seg_lit: [f32; PICKS.len()],
     /// Índices de `ITEMS` (interruptores y plegables).
     hover: Option<usize>,
     pressed: Option<usize>,
@@ -672,20 +807,20 @@ impl Ui {
         let rt = d2d.CreateDCRenderTarget(&raw const props).ok()?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         let brush = rt.CreateSolidColorBrush(&rgb(HI), None).ok()?;
-        let square = d2d
-            .CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES {
-                    startCap: D2D1_CAP_STYLE_SQUARE,
-                    endCap: D2D1_CAP_STYLE_SQUARE,
-                    dashCap: D2D1_CAP_STYLE_FLAT,
-                    lineJoin: D2D1_LINE_JOIN_MITER,
-                    miterLimit: 10.0,
-                    dashStyle: D2D1_DASH_STYLE_SOLID,
-                    dashOffset: 0.0,
-                },
-                None,
-            )
-            .ok()?;
+        let stroke = |cap, join| {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: cap,
+                endCap: cap,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                lineJoin: join,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            d2d.CreateStrokeStyle(&raw const props, None).ok()
+        };
+        let square = stroke(D2D1_CAP_STYLE_SQUARE, D2D1_LINE_JOIN_MITER)?;
+        let round = stroke(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND)?;
         let fmts = Fmts::new(&dw)?;
         let vals = (hooks.read)();
         let edit = CreateWindowExW(
@@ -713,6 +848,7 @@ impl Ui {
             rt,
             brush,
             square,
+            round,
             fmts,
             dpi: GetDpiForWindow(hwnd).max(96),
             rows,
@@ -724,11 +860,11 @@ impl Ui {
             res: timer::query(),
             anim: [0.0; TOGGLES],
             needle: 0.0,
-            fold_anim: [0.0; 2],
-            glow: [0.0; 2],
+            fold_anim: [0.0; FOLDS.len()],
+            glow: [0.0; FOLDS.len()],
             sw_hover: [0.0; TOGGLES],
-            seg_pos: [0.0; 3],
-            seg_lit: [0.0; 3],
+            seg_pos: [0.0; PICKS.len()],
+            seg_lit: [0.0; PICKS.len()],
             hover: None,
             pressed: None,
             focus: (0..ITEMS.len()).find(|&i| interactive(i)).unwrap_or(0),
@@ -774,7 +910,8 @@ impl Ui {
     unsafe fn outer_size(&self) -> (i32, i32) {
         let (_, h) = layout(self.open);
         let s = self.scale();
-        let mut r = RECT { left: 0, top: 0, right: (W * s).round() as i32, bottom: (h * s).round() as i32 };
+        let w = content_w(self.open);
+        let mut r = RECT { left: 0, top: 0, right: (w * s).round() as i32, bottom: (h * s).round() as i32 };
         let _ = AdjustWindowRectExForDpi(&raw mut r, STYLE, false, WINDOW_EX_STYLE::default(), self.dpi);
         let work = self.work_area();
         let max_h = work.bottom - work.top;
@@ -809,19 +946,32 @@ impl Ui {
         }
     }
 
-    /// Pliega o despliega: la ventana crece o encoge hacia abajo y, si se
-    /// saldría de la pantalla, sube lo justo.
+    /// Pliega o despliega: la ventana crece o encoge hacia abajo (Advanced)
+    /// o hacia la derecha (System) y, si se saldría de la pantalla, se mueve
+    /// lo justo. Abrir uno de los dos cierra el otro.
     unsafe fn fold(&mut self, f: Fold) {
         match f {
-            Fold::Advanced => self.open.advanced = !self.open.advanced,
+            Fold::Advanced => {
+                self.open.advanced = !self.open.advanced;
+                if self.open.advanced {
+                    self.open.system = false;
+                }
+            }
             Fold::Saved => self.open.saved = !self.open.saved,
+            Fold::System => {
+                self.open.system = !self.open.system;
+                if self.open.system {
+                    self.open.advanced = false;
+                    self.open.saved = false;
+                }
+            }
         }
         self.relayout();
         self.animate();
     }
 
-    /// Recalcula las filas y ajusta el alto de la ventana (crece hacia abajo;
-    /// si se saldría de la pantalla, sube lo justo).
+    /// Recalcula las filas y ajusta el tamaño de la ventana (crece hacia
+    /// abajo y a la derecha; si se saldría de la pantalla, se mueve lo justo).
     unsafe fn relayout(&mut self) {
         self.rows = layout(self.open).0;
         let (w, h) = self.outer_size();
@@ -829,7 +979,8 @@ impl Ui {
         let _ = GetWindowRect(self.hwnd, &raw mut r);
         let work = self.work_area();
         let top = r.top.min(work.bottom - h).max(work.top);
-        let _ = SetWindowPos(self.hwnd, None, r.left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let left = r.left.min(work.right - w).max(work.left);
+        let _ = SetWindowPos(self.hwnd, None, left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         self.scroll = self.scroll.min(self.max_scroll());
         self.place_edit();
         self.invalidate();
@@ -908,6 +1059,7 @@ impl Ui {
             Pick::Screen if !self.vals.prefs.screen_care => 0,
             // Minutos puestos a mano en el JSON: se marca el más cercano.
             Pick::Screen => settings::nearest_screen_minutes(self.vals.screen_minutes) + 1,
+            Pick::Taskbar => TaskbarStyle::ALL.iter().position(|t| *t == self.vals.prefs.taskbar).unwrap_or(0),
         }
     }
 
@@ -945,6 +1097,11 @@ impl Ui {
                 }
                 self.vals.prefs.screen_care = on;
                 (self.hooks.write)(Change::ScreenCare(on, self.vals.screen_minutes));
+            }
+            Pick::Taskbar => {
+                let style = TaskbarStyle::ALL[i];
+                self.vals.prefs.taskbar = style;
+                (self.hooks.write)(Change::Taskbar(style));
             }
         }
         self.animate();
@@ -1071,7 +1228,7 @@ impl Ui {
     fn choice_lit(&self, pick: Pick) -> f32 {
         let cur = self.choice(pick);
         let on = match pick {
-            Pick::Timer | Pick::Screen => cur != 0,
+            Pick::Timer | Pick::Screen | Pick::Taskbar => cur != 0,
             Pick::Player => cur != Player::ALL.len() - 1,
         };
         f32::from(u8::from(on))
@@ -1131,11 +1288,11 @@ impl Ui {
             goals.push((self.choice(pick) as f32, 1.3));
             goals.push((self.choice_lit(pick), 0.6));
         }
-        let [f0, f1] = &mut self.fold_anim;
-        let [g0, g1] = &mut self.glow;
-        let [p0, p1, p2] = &mut self.seg_pos;
-        let [l0, l1, l2] = &mut self.seg_lit;
-        let vals = [f0, g0, f1, g1].into_iter().chain(self.sw_hover.iter_mut()).chain([p0, l0, p1, l1, p2, l2]);
+        // En el mismo orden que `goals`: por plegable, giro y brillo; luego
+        // los interruptores; por selector, posición y brillo.
+        let folds = self.fold_anim.iter_mut().zip(self.glow.iter_mut()).flat_map(|(f, g)| [f, g]);
+        let picks = self.seg_pos.iter_mut().zip(self.seg_lit.iter_mut()).flat_map(|(p, l)| [p, l]);
+        let vals = folds.chain(self.sw_hover.iter_mut()).chain(picks);
         for (v, (t, rate)) in vals.zip(goals) {
             let d = t - *v;
             if d.abs() < 0.002 {
@@ -1148,14 +1305,27 @@ impl Ui {
         done
     }
 
-    /// Elemento pulsable (índice de `ITEMS`) bajo un punto en DIP.
+    /// Elemento pulsable (índice de `ITEMS`) bajo un punto en DIP. La barra
+    /// lateral se puede pulsar en todo el margen que ocupa.
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        if !(PAD..=W - PAD).contains(&x) {
+        let col = if x < W - PAD {
+            Col::Main
+        } else if x <= W {
+            Col::Rail
+        } else {
+            Col::Side
+        };
+        let lx = x - match col {
+            Col::Main => 0.0,
+            Col::Rail => W - PAD,
+            Col::Side => SIDE_X,
+        };
+        if col != Col::Rail && !(PAD..=W - PAD).contains(&lx) {
             return None;
         }
         (0..ITEMS.len()).find(|&i| {
             let (t, b) = self.rows[i];
-            interactive(i) && visible(i, self.open) && (t..b).contains(&y)
+            column(i) == col && interactive(i) && visible(i, self.open) && (t..b).contains(&y)
         })
     }
 
@@ -1240,6 +1410,8 @@ impl Ui {
             WM_MOUSEMOVE => {
                 let (x, y) = self.dip(lp);
                 let hover = self.hit(x, y);
+                // Los selectores miden la x desde el borde de su columna.
+                let x = x - hover.map_or(0.0, col_x);
                 let on_choice = hover.is_some_and(|i| matches!(ITEMS[i], Item::Choice(..)));
                 if hover != self.hover || (on_choice && (x - self.mouse_x).abs() > 0.5) {
                     self.hover = hover;
@@ -1278,7 +1450,7 @@ impl Ui {
                 if let Some(i) = self.pressed.take() {
                     if self.hit(x, y) == Some(i) {
                         self.focus = i;
-                        self.activate(i, Some(x));
+                        self.activate(i, Some(x - col_x(i)));
                     }
                 }
                 self.invalidate();
@@ -1358,7 +1530,8 @@ impl Drop for Ui {
     }
 }
 
-const FOLDS: [Fold; 2] = [Fold::Advanced, Fold::Saved];
+/// En el orden de `Fold as usize`.
+const FOLDS: [Fold; 3] = [Fold::Advanced, Fold::Saved, Fold::System];
 
 /// Índice del plegable `f` en `ITEMS`.
 fn fold_idx(f: Fold) -> usize {
@@ -1393,6 +1566,12 @@ const OCTAVES: f32 = 5.0;
 const SWEEP: f32 = 240.0 * PI / 180.0;
 /// Empieza abajo a la izquierda (210° en sentido horario desde las 3).
 const START: f32 = 150.0 * PI / 180.0;
+
+/// Segmentos de cada cifra en la pantalla de siete segmentos: bit 0 = a
+/// (arriba), luego b, c, d, e y f en el sentido del reloj, y bit 6 = g (en
+/// medio).
+const SEVEN: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
+const SEVEN_DASH: u8 = 0x40;
 
 /// Ángulo (en coordenadas de pantalla: y hacia abajo) para `ms` milisegundos.
 fn dial_angle(ms: f32) -> f32 {
@@ -1449,9 +1628,8 @@ impl Fmts {
             title: f(14.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             sub: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             section: f(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
-            big: f(30.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
+            cap: f(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
             unit: f(13.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
-            small: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             small_r: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, r)?,
             tiny: f(8.5, DWRITE_FONT_WEIGHT_NORMAL, c)?,
             seg: f(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?,
@@ -1479,6 +1657,74 @@ impl Ui {
     unsafe fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
         self.brush.SetColor(&raw const c);
         &self.brush
+    }
+
+    unsafe fn stops(&self, stops: &[(f32, D2D1_COLOR_F)]) -> Option<ID2D1GradientStopCollection> {
+        let s: Vec<D2D1_GRADIENT_STOP> =
+            stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
+        self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()
+    }
+
+    /// Degradado lineal de `a` a `b`.
+    unsafe fn linear(&self, a: Vector2, b: Vector2, stops: &[(f32, D2D1_COLOR_F)]) -> Option<ID2D1LinearGradientBrush> {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b };
+        self.rt.CreateLinearGradientBrush(&raw const props, None, &self.stops(stops)?).ok()
+    }
+
+    /// Degradado radial de centro `c` y radio `r`.
+    unsafe fn radial(&self, c: Vector2, r: f32, stops: &[(f32, D2D1_COLOR_F)]) -> Option<ID2D1RadialGradientBrush> {
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: c,
+            gradientOriginOffset: pt(0.0, 0.0),
+            radiusX: r,
+            radiusY: r,
+        };
+        self.rt.CreateRadialGradientBrush(&raw const props, None, &self.stops(stops)?).ok()
+    }
+
+    /// Figura a medida: `f` la traza en el `sink`.
+    unsafe fn path(&self, f: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry> {
+        let geo = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
+        let sink = geo.Open().ok()?;
+        f(&sink);
+        sink.Close().ok()?;
+        Some(geo)
+    }
+
+    /// Polígono cerrado y relleno.
+    unsafe fn fill_poly(&self, pts: &[Vector2], c: D2D1_COLOR_F) {
+        let Some((first, rest)) = pts.split_first() else { return };
+        if let Some(geo) = self.path(|s| {
+            s.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
+            s.AddLines(rest);
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }) {
+            self.rt.FillGeometry(&geo, self.color(c), None);
+        }
+    }
+
+    /// Arco de circunferencia (de `a0` a `a1` en sentido horario) con
+    /// puntas redondas.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, c: D2D1_COLOR_F) {
+        if a1 - a0 < 0.002 {
+            return;
+        }
+        let at = |a: f32| pt(cx + a.cos() * r, cy + a.sin() * r);
+        let seg = D2D1_ARC_SEGMENT {
+            point: at(a1),
+            size: D2D_SIZE_F { width: r, height: r },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: if a1 - a0 > PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+        };
+        if let Some(geo) = self.path(|s| {
+            s.BeginFigure(at(a0), D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddArc(&raw const seg);
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+        }) {
+            self.rt.DrawGeometry(&geo, self.color(c), w, &self.round);
+        }
     }
 
     unsafe fn text(&self, s: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, c: u32) {
@@ -1546,7 +1792,6 @@ impl Ui {
         self.rt.SetDpi(dpi, dpi);
         self.rt.BeginDraw();
         self.rt.Clear(Some(&rgb(BG)));
-        self.rt.SetTransform(&Matrix3x2::translation(0.0, -self.scroll));
         self.paint_items();
         self.rt.SetTransform(&Matrix3x2::identity());
         self.paint_scrollbar(&cr);
@@ -1563,8 +1808,14 @@ impl Ui {
         let total = view + max;
         let h = (view * view / total).max(24.0);
         let y = (view - h) * self.scroll / max;
-        let bar = rrect(W - 6.0, y + 2.0, W - 3.0, y + h - 2.0, 1.5);
+        let right = (cr.right - cr.left) as f32 / self.scale();
+        let bar = rrect(right - 6.0, y + 2.0, right - 3.0, y + h - 2.0, 1.5);
         self.rt.FillRoundedRectangle(&raw const bar, self.color(rgb(FAINT)));
+    }
+
+    /// Cada elemento se pinta en su columna: el origen se mueve a ella.
+    unsafe fn at_column(&self, idx: usize) {
+        self.rt.SetTransform(&Matrix3x2::translation(col_x(idx), -self.scroll));
     }
 
     unsafe fn paint_items(&self) {
@@ -1573,6 +1824,7 @@ impl Ui {
             if !matches!(it, Item::Section(_)) || !visible(i, self.open) {
                 continue;
             }
+            self.at_column(i);
             let rows = i + 1..ITEMS.len();
             let last = rows.take_while(|&j| in_plate(&ITEMS[j])).last().unwrap_or(i);
             let (t, b) = (self.rows[i + 1].0, self.rows[last].1);
@@ -1583,6 +1835,7 @@ impl Ui {
                 continue;
             }
             let (t, b) = self.rows[idx];
+            self.at_column(idx);
             match it {
                 Item::Section(name) => self.paint_section(name, t, b),
                 Item::Toggle(key, title, icon) => {
@@ -1603,11 +1856,11 @@ impl Ui {
         }
     }
 
-    /// Divisoria con la fila de encima de la misma placa: va del texto al
-    /// borde de la placa.
+    /// Divisoria con la fila de encima de la misma placa: con `INSET` a cada
+    /// lado, como el contenido.
     unsafe fn divider(&self, idx: usize, t: f32) {
         if idx > 0 && in_plate(&ITEMS[idx - 1]) && !matches!(ITEMS[idx - 1], Item::UrlField) {
-            self.line(pt(TEXT_X, t + 0.5), pt(W - PAD - 1.0, t + 0.5), 1.0, rgb(RULE));
+            self.line(pt(PAD + INSET, t + 0.5), pt(RIGHT_X, t + 0.5), 1.0, rgb(RULE));
         }
     }
 
@@ -1617,8 +1870,9 @@ impl Ui {
         let hovered = self.row_state(idx, t, b, 4.0);
         let cur = self.choice(pick);
         let lit = self.seg_lit[pick as usize];
-        self.icon(icon, PAD + 16.0, (t + 12.0).round(), if lit > 0.5 { HI } else { MID });
-        let tw = W - TEXT_X - PAD - 16.0;
+        // El icono, a la misma altura que en las filas con interruptor.
+        self.icon(icon, ICON_X, (t + ROW / 2.0 - ICON / 2.0).round(), if lit > 0.5 { HI } else { MID });
+        let tw = RIGHT_X - TEXT_X;
         self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
         self.text(&self.choice_note(pick, cur), &self.fmts.sub, TEXT_X, t + 25.0, tw, LO);
         let labels = pick.labels();
@@ -1697,6 +1951,9 @@ impl Ui {
             (Pick::Screen, _) => {
                 format!("Screen off after {} min idle; music keeps playing", self.vals.screen_minutes)
             }
+            (Pick::Taskbar, 0) => "As Windows paints it".into(),
+            (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
+            (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
         }
     }
 
@@ -1720,7 +1977,7 @@ impl Ui {
         } else {
             ("Press Enter to apply changes", LO)
         };
-        self.text(note, &self.fmts.sub, l + 2.0, fb + 2.0, r - l, c);
+        self.text(note, &self.fmts.sub, l + 2.0, fb + 4.0, r - l, c);
         if self.vals.custom_url.is_empty() && !focused && GetWindowTextLengthW(self.edit) == 0 {
             self.text("https://", &self.fmts.sub, l + 9.0, ft + 6.0, r - l - 16.0, FAINT);
         }
@@ -1768,8 +2025,17 @@ impl Ui {
     unsafe fn paint_expander(&self, idx: usize, f: Fold, title: &str, t: f32, b: f32) {
         let mid = f32::midpoint(t, b);
         match f {
-            Fold::Advanced => self.paint_fold_rule(idx, title, mid),
+            // De borde a borde de la placa, como la regla de las secciones.
+            Fold::Advanced => self.paint_fold_rule(idx, f, title, mid, W, PAD + 0.5),
             Fold::Saved => self.paint_fold_link(idx, title, mid),
+            Fold::System => {
+                // La misma regla, girada: se lee de abajo arriba y "abajo"
+                // (hacia lo que se despliega) apunta a la derecha, al panel.
+                // x local 0 = abajo de la barra; y local 0 = su centro.
+                let m = Matrix3x2 { M11: 0.0, M12: -1.0, M21: 1.0, M22: 0.0, M31: RAIL_X, M32: b - self.scroll };
+                self.rt.SetTransform(&raw const m);
+                self.paint_fold_rule(idx, f, title, 0.0, b - t, 1.0);
+            }
         }
     }
 
@@ -1803,7 +2069,8 @@ impl Ui {
         }
         // La versión, al pie y a la derecha (antes iba en la cabecera).
         let v = concat!("v", env!("CARGO_PKG_VERSION"));
-        self.text(v, &self.fmts.small_r, W - PAD - 120.0, mid - 8.0, 120.0, FAINT);
+        // Termina a la misma distancia del borde que la flecha de la izquierda.
+        self.text(v, &self.fmts.small_r, W - PAD - 4.0 - 120.0, mid - 8.0, 120.0, FAINT);
         if self.keyboard && self.focus == idx && self.is_active() {
             let r = rrect(PAD - 2.0, mid - 10.0, x + tw + 8.0, mid + 10.0, 5.0);
             self.rt.DrawRoundedRectangle(&raw const r, self.color(rgb(HI)), 1.5, None);
@@ -1816,10 +2083,12 @@ impl Ui {
         let (lx, x) = (PAD + 8.5, PAD + 18.0);
         let y = (t + 9.0).round() + 0.5;
         let c = mix(BG, FAINT, f);
-        // Baja primero y luego corre hacia la ruta.
+        // Baja primero (desde justo debajo de la flecha del enlace) y luego
+        // corre hacia la ruta.
+        let top = t - LINK / 2.0 + 8.0;
         let down = (f * 2.0).min(1.0);
         let across = (f * 2.0 - 1.0).clamp(0.0, 1.0);
-        self.line(pt(lx, t - 4.0), pt(lx, t - 4.0 + (y - t + 4.0) * down), 1.0, c);
+        self.line(pt(lx, top), pt(lx, top + (y - top) * down), 1.0, c);
         if across > 0.0 {
             self.line(pt(lx, y), pt(lx + (x - 4.0 - lx) * across, y), 1.0, c);
         }
@@ -1839,29 +2108,34 @@ impl Ui {
     /// Con el ratón encima, un trazo más claro sale del rótulo y corre hacia
     /// los dos bordes; al abrir, la flecha gira media vuelta y los extremos
     /// de la regla se doblan hacia abajo, abrazando lo que se despliega.
-    unsafe fn paint_fold_rule(&self, idx: usize, title: &str, mid: f32) {
-        let g = self.glow[Fold::Advanced as usize];
-        let f = self.fold_anim[Fold::Advanced as usize];
+    /// `len` es el largo del tramo e `inset` dónde van los corchetes de cada
+    /// punta (en el centro de un píxel, para que salgan nítidos); la regla
+    /// llega medio píxel más allá, justo al borde de ese píxel. La de System
+    /// va de pie, girada, y de punta a punta.
+    unsafe fn paint_fold_rule(&self, idx: usize, fold: Fold, title: &str, mid: f32, len: f32, inset: f32) {
+        let g = self.glow[fold as usize];
+        let f = self.fold_anim[fold as usize];
         let pressed = self.pressed == Some(idx) && self.hover == Some(idx);
         let tw = self.text_width(title, &self.fmts.sub);
         let (chev, gap, pad) = (8.0, 7.0, 12.0);
         let group = tw + gap + chev;
-        let gl = (W - group) / 2.0;
+        let gl = ((len - group) / 2.0).round();
         let gr = gl + group;
         let y = mid.round() + 0.5;
         let ink = if pressed { rgb(HI) } else { mix(LO, HI, g) };
 
         // Regla de base, partida por el rótulo.
-        let (l0, r0) = (PAD + 1.0, W - PAD - 1.0);
+        let (l0, r0) = (inset, len - inset);
+        let (le, re) = (l0 - 0.5, r0 + 0.5);
         let (la, rb) = (gl - pad, gr + pad);
-        self.line(pt(l0, y), pt(la, y), 1.0, rgb(RULE));
-        self.line(pt(rb, y), pt(r0, y), 1.0, rgb(RULE));
+        self.line(pt(le, y), pt(la, y), 1.0, rgb(RULE));
+        self.line(pt(rb, y), pt(re, y), 1.0, rgb(RULE));
         // Trazo encendido: crece del rótulo hacia fuera.
         if g > 0.01 {
             let e = 1.0 - (1.0 - g) * (1.0 - g);
             let c = mix(RULE, MID, 0.55 * g);
-            self.line(pt(la - (la - l0) * e, y), pt(la, y), 1.0, c);
-            self.line(pt(rb, y), pt(rb + (r0 - rb) * e, y), 1.0, c);
+            self.line(pt(la - (la - le) * e, y), pt(la, y), 1.0, c);
+            self.line(pt(rb, y), pt(rb + (re - rb) * e, y), 1.0, c);
         }
         // Abierto: los extremos bajan como corchetes (6 px).
         if f > 0.01 {
@@ -1896,10 +2170,10 @@ impl Ui {
 
     unsafe fn paint_section(&self, name: &str, t: f32, b: f32) {
         let y = b - 21.0;
-        self.text(name, &self.fmts.section, PAD + 2.0, y, 200.0, LO);
+        self.text(name, &self.fmts.section, SECTION_X, y, 200.0, LO);
         // Regla grabada que sale del rótulo y muere en el borde de la placa.
-        let x = PAD + 2.0 + self.text_width(name, &self.fmts.section) + 10.0;
-        let ry = (y + 8.0).round() + 0.5;
+        let x = SECTION_X + self.text_width(name, &self.fmts.section) + 10.0;
+        let ry = section_rule_y(b);
         self.line(pt(x, ry), pt(W - PAD, ry), 1.0, rgb(RULE));
         let _ = t;
     }
@@ -1910,14 +2184,16 @@ impl Ui {
         let p = slot(idx).map_or(0.0, |i| self.anim[i]);
         let mid = f32::midpoint(t, b);
         // El icono se enciende con su interruptor (tinta media -> alta).
-        self.icon(icon, PAD + 16.0, (mid - ICON / 2.0).round(), if p > 0.5 { HI } else { MID });
-        self.text(title, &self.fmts.title, TEXT_X, t + 6.0, W - TEXT_X - PAD - SW_W - 28.0, HI);
+        self.icon(icon, ICON_X, (mid - ICON / 2.0).round(), if p > 0.5 { HI } else { MID });
+        // Del texto al interruptor, el mismo hueco que del icono al texto.
+        let tw = RIGHT_X - SW_W - 14.0 - TEXT_X;
+        self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
         let sub = subtitle(key, self);
         let sub_c = if key == Key::Global && self.global_failed { ACCENT } else { LO };
-        self.text(&sub, &self.fmts.sub, TEXT_X, t + 25.0, W - TEXT_X - PAD - SW_W - 28.0, sub_c);
+        self.text(&sub, &self.fmts.sub, TEXT_X, t + 25.0, tw, sub_c);
         let h = slot(idx).map_or(0.0, |i| self.sw_hover[i]);
         let pressed = hovered && self.pressed == Some(idx);
-        self.paint_switch(W - PAD - 16.0 - SW_W, mid - SW_H / 2.0, p, h, pressed, busy);
+        self.paint_switch(RIGHT_X - SW_W, mid - SW_H / 2.0, p, h, pressed, busy);
     }
 
     /// Interruptor dibujado como una pieza de máquina: una ranura fresada
@@ -1986,92 +2262,224 @@ impl Ui {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
 
-    /// El instrumento: dial con escala de octavas, aguja, tornillos en las
-    /// esquinas de su placa y las lecturas a la derecha.
+    /// El instrumento: a la izquierda, el dial (escala de octavas y aguja,
+    /// en su placa con un tornillo en cada esquina); a la derecha, el piloto,
+    /// la pantalla de siete segmentos con la resolución actual y una tira con
+    /// los datos del sistema.
     unsafe fn paint_gauge(&self, t: f32, b: f32) {
-        let r = 50.0;
-        let (cx, cy) = (PAD + 18.0 + r, f32::midpoint(t, b) + 4.0);
-        // Placa del dial con sus cuatro tornillos.
-        let plate = rrect(cx - r - 8.0, cy - r - 12.0, cx + r + 8.0, cy + r + 4.0, 6.0);
+        // Placa cuadrada con `INSET` a la izquierda, arriba y abajo (su borde
+        // izquierdo cae en la columna de los iconos) y el dial centrado en ella.
+        let half = DIAL_R + DIAL_M;
+        let (cx, cy) = (PAD + INSET + half, f32::midpoint(t, b));
+        self.paint_dial(cx, cy);
+        self.paint_readouts(cx + half + 18.0, cy - half);
+    }
+
+    unsafe fn paint_dial(&self, cx: f32, cy: f32) {
+        let r = DIAL_R;
+        let half = r + DIAL_M;
+        let plate = rrect(cx - half, cy - half, cx + half, cy + half, 6.0);
         self.rt.FillRoundedRectangle(&raw const plate, self.color(mix(CARD, BG, 0.45)));
         for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let (x, y) = (cx + sx * (r + 3.0), if sy < 0.0 { cy - r - 7.0 } else { cy + r - 1.0 });
+            let (x, y) = (cx + sx * (half - 5.0), cy + sy * (half - 5.0));
             self.rt.FillEllipse(&circle(x, y, 1.6), self.color(rgb(BEZEL)));
             self.rt.FillEllipse(&circle(x, y, 0.6), self.color(rgb(FAINT)));
         }
-        // Bisel y esfera.
-        self.rt.FillEllipse(&circle(cx, cy, r), self.color(rgb(BEZEL)));
-        self.rt.FillEllipse(&circle(cx, cy, r - 2.5), self.color(rgb(FACE)));
-        self.rt.DrawEllipse(&circle(cx, cy, r - 4.5), self.color(rgb(CARD_EDGE)), 0.75, None);
-        // Marcas: cada octava (mayor) partida en cuartos de octava.
+
+        // Sombra de contacto y bisel de metal: luz arriba, sombra abajo.
+        self.rt.FillEllipse(&circle(cx, cy + 1.0, r + 1.0), self.color(rgb(BG)));
+        let bezel = circle(cx, cy, r);
+        let metal = [(0.0, mix(BEZEL, MID, 0.3)), (0.5, rgb(BEZEL)), (1.0, mix(BEZEL, BG, 0.6))];
+        match self.linear(pt(cx, cy - r), pt(cx, cy + r), &metal) {
+            Some(g) => self.rt.FillEllipse(&raw const bezel, &g),
+            None => self.rt.FillEllipse(&raw const bezel, self.color(rgb(BEZEL))),
+        }
+        // Esfera abombada: más clara arriba, donde le da la luz.
+        let face_r = r - 3.0;
+        let face = circle(cx, cy, face_r);
+        let dome = [(0.0, mix(FACE, BEZEL, 0.5)), (1.0, mix(FACE, BG, 0.5))];
+        match self.radial(pt(cx, cy - r * 0.45), r * 1.3, &dome) {
+            Some(g) => self.rt.FillEllipse(&raw const face, &g),
+            None => self.rt.FillEllipse(&raw const face, self.color(rgb(FACE))),
+        }
+        self.rt.DrawEllipse(&circle(cx, cy, face_r - 0.25), self.color(rgba(0, 0.6)), 0.75, None);
+
+        // Escala: un canal hundido y, encima, el tramo encendido de 16 ms a
+        // la lectura, con su halo. Las cifras van por fuera del canal, más
+        // allá de la punta de la aguja, que así nunca las tapa.
+        let track = r - 15.0;
+        self.arc(cx, cy, track, START, START + SWEEP, 3.0, rgba(0, 0.55));
+        self.arc(cx, cy, track, START, self.needle, 7.0, rgba(ACCENT, 0.12));
+        self.arc(cx, cy, track, START, self.needle, 2.5, rgb(ACCENT));
+        // Marcas por dentro del canal: cada octava (mayor) partida en cuartos.
+        // La cifra más cerca de la aguja se enciende.
         let labels = ["16", "8", "4", "2", "1", ".5"];
         let steps = (OCTAVES as usize) * 4;
+        let near = ((self.needle - START) / SWEEP * OCTAVES).round().clamp(0.0, OCTAVES) as usize;
         for s in 0..=steps {
             let a = START + SWEEP * s as f32 / steps as f32;
             let (ca, sa) = (a.cos(), a.sin());
             let major = s % 4 == 0;
-            let last = s == steps;
-            let (r0, r1) = if major { (r - 13.0, r - 6.0) } else { (r - 10.0, r - 6.0) };
-            let c = if last {
-                rgb(HI)
-            } else if major {
-                rgb(MID)
-            } else {
-                rgb(LO)
-            };
-            let w = if major { 1.4 } else { 0.9 };
+            let r0 = track - 3.5;
+            let (r1, w, c) = if major { (track - 9.5, 1.4, rgb(MID)) } else { (track - 6.5, 1.0, rgb(LO)) };
             self.line(pt(cx + ca * r0, cy + sa * r0), pt(cx + ca * r1, cy + sa * r1), w, c);
             if major {
-                let lr = r - 21.0;
+                let lr = face_r - 5.0;
                 let (lx, ly) = (cx + ca * lr, cy + sa * lr);
-                self.text(labels[s / 4], &self.fmts.tiny, lx - 9.0, ly - 6.0, 18.0, if last { HI } else { LO });
+                let c = if s / 4 == near { HI } else { LO };
+                self.text(labels[s / 4], &self.fmts.tiny, lx - 9.0, ly - 6.0, 18.0, c);
             }
         }
-        // Arco de la escala, de la primera a la última marca.
-        self.paint_arc(cx, cy, r - 6.0, START, START + SWEEP, rgb(FAINT));
-        // Tramo encendido: de 16 ms a la lectura actual.
-        if self.needle > START + 0.01 {
-            self.paint_arc(cx, cy, r - 6.0, START, self.needle, rgb(ACCENT));
-        }
-        self.text("ms", &self.fmts.tiny, cx - 9.0, cy + 16.0, 18.0, LO);
-        // Aguja con cola, eje y tornillo.
-        let (ca, sa) = (self.needle.cos(), self.needle.sin());
-        self.line(pt(cx - ca * 9.0, cy - sa * 9.0), pt(cx + ca * (r - 8.0), cy + sa * (r - 8.0)), 1.6, rgb(ACCENT));
-        self.rt.FillEllipse(&circle(cx, cy, 4.2), self.color(rgb(BEZEL)));
-        self.rt.DrawEllipse(&circle(cx, cy, 4.2), self.color(rgb(ACCENT)), 1.0, None);
-        self.rt.FillEllipse(&circle(cx, cy, 1.2), self.color(rgb(HI)));
+        self.text("ms", &self.fmts.tiny, cx - 9.0, cy + 15.0, 18.0, LO);
 
-        // Lecturas.
-        let x = cx + r + 26.0;
-        let wr = W - PAD - 16.0 - x;
-        let (lamp, lamp_c) =
-            if timer::active() { ("MusicRG request on", ACCENT) } else { ("No request from MusicRG", FAINT) };
-        self.rt.FillEllipse(&circle(x + 3.0, t + 21.0, 3.0), self.color(rgb(lamp_c)));
-        self.text(lamp, &self.fmts.sub, x + 12.0, t + 13.0, wr - 12.0, LO);
-        let (cur, min, max) = self
-            .res
-            .map_or(("—".into(), "—".into(), "—".into()), |r| (fmt_ms(r.cur), fmt_ms(r.min), fmt_ms(r.max)));
-        self.text(&cur, &self.fmts.big, x - 1.0, t + 28.0, wr, HI);
-        let cw = self.text_width(&cur, &self.fmts.big);
-        self.text("ms current", &self.fmts.unit, x + cw + 5.0, t + 44.0, wr - cw - 5.0, LO);
-        for (k, (name, v)) in [("Minimum", &min), ("Maximum", &max)].into_iter().enumerate() {
-            let y = t + 76.0 + 22.0 * k as f32;
-            self.line(pt(x, y - 3.5), pt(W - PAD - 1.0, y - 3.5), 1.0, rgb(RULE));
-            self.text(name, &self.fmts.small, x, y, wr, LO);
-            self.text(&format!("{v} ms"), &self.fmts.small_r, x, y, wr, MID);
+        // Aguja afilada con contrapeso, su sombra y un filo de luz. La punta
+        // cruza el canal.
+        let (ca, sa) = (self.needle.cos(), self.needle.sin());
+        let at = |u: f32, v: f32, d: f32| pt(cx + u * ca - v * sa + d * 0.5, cy + u * sa + v * ca + d);
+        let len = track + 1.5;
+        let needle = |d: f32| {
+            [
+                at(len, -0.5, d),
+                at(len, 0.5, d),
+                at(0.0, 2.2, d),
+                at(-13.0, 1.4, d),
+                at(-13.0, -1.4, d),
+                at(0.0, -2.2, d),
+            ]
+        };
+        self.fill_poly(&needle(2.0), rgba(0, 0.5));
+        self.fill_poly(&needle(0.0), rgb(ACCENT));
+        self.line(at(2.0, 0.0, 0.0), at(len - 6.0, 0.0, 0.0), 0.6, rgba(HI, 0.35));
+        let weight = at(-10.5, 0.0, 0.0);
+        self.rt.FillEllipse(&circle(weight.X, weight.Y, 3.2), self.color(mix(ACCENT, BG, 0.35)));
+        // Eje: tapa de metal y un tornillo cuya ranura gira con la aguja.
+        self.rt.FillEllipse(&circle(cx + 0.5, cy + 1.5, 6.5), self.color(rgba(0, 0.45)));
+        let cap = circle(cx, cy, 6.5);
+        let shine = [(0.0, mix(BEZEL, MID, 0.45)), (1.0, mix(BEZEL, BG, 0.4))];
+        match self.linear(pt(cx, cy - 6.5), pt(cx, cy + 6.5), &shine) {
+            Some(g) => self.rt.FillEllipse(&raw const cap, &g),
+            None => self.rt.FillEllipse(&raw const cap, self.color(rgb(BEZEL))),
+        }
+        self.rt.DrawEllipse(&circle(cx, cy, 6.0), self.color(rgba(HI, 0.08)), 1.0, None);
+        self.rt.FillEllipse(&circle(cx, cy, 2.4), self.color(rgb(FACE)));
+        let (sx, sy) = (-sa * 2.0, ca * 2.0);
+        self.line(pt(cx - sx, cy - sy), pt(cx + sx, cy + sy), 0.9, mix(FACE, LO, 0.6));
+    }
+
+    /// Lecturas, de `x` al borde del contenido. `top` es el de la placa del
+    /// dial: el piloto empieza a la altura del canto de arriba de la esfera
+    /// y la tira de datos acaba en el de abajo.
+    unsafe fn paint_readouts(&self, x: f32, top: f32) {
+        let right = RIGHT_X;
+        let on = timer::active();
+        // Piloto: un LED con su aro; encendido, con halo y un punto de brillo.
+        let (lx, ly) = (x + 4.5, top + 12.0);
+        if on {
+            self.rt.FillEllipse(&circle(lx, ly, 8.0), self.color(rgba(ACCENT, 0.12)));
+        }
+        self.rt.FillEllipse(&circle(lx, ly, 4.5), self.color(mix(BEZEL, BG, 0.3)));
+        self.rt.FillEllipse(&circle(lx, ly, 3.0), self.color(if on { rgb(ACCENT) } else { mix(FACE, FAINT, 0.7) }));
+        if on {
+            self.rt.FillEllipse(&circle(lx - 1.0, ly - 1.0, 1.0), self.color(rgba(HI, 0.6)));
+        }
+        let lamp = if on { "MusicRG request on" } else { "No request from MusicRG" };
+        self.text(lamp, &self.fmts.sub, x + 15.0, top + 4.0, right - x - 15.0, LO);
+
+        // Pantalla: una ventana hundida con la resolución actual en siete
+        // segmentos (rojos si la pide MusicRG), su leyenda y la unidad.
+        let (dt, db) = (top + 24.0, top + 76.0);
+        self.slot(x, dt, right, db, rgb(BEZEL));
+        self.text("CURRENT", &self.fmts.cap, x + 12.0, dt + 14.0, 80.0, LO);
+        self.text("RESOLUTION", &self.fmts.cap, x + 12.0, dt + 26.0, 80.0, FAINT);
+        let unit_w = self.text_width("ms", &self.fmts.unit);
+        let h = 30.0;
+        let d_top = f32::midpoint(dt, db) - h / 2.0;
+        self.text("ms", &self.fmts.unit, right - 12.0 - unit_w, d_top + h - 14.0, unit_w + 2.0, LO);
+        let value = self.res.map_or_else(|| "-.---".to_owned(), |r| fmt_ms(r.cur));
+        self.seven_seg(&value, 5, right - 12.0 - unit_w - 6.0, d_top, h, if on { ACCENT } else { MID }, on);
+
+        // Datos del sistema: tres columnas grabadas, separadas por rayas.
+        let (min, max, hz) = self.res.map_or_else(
+            || ("\u{2014}".to_owned(), "\u{2014}".to_owned(), "\u{2014}".to_owned()),
+            |r| {
+                let hz = 1000.0 / timer::ms(r.cur).max(0.001);
+                (format!("{} ms", fmt_ms(r.min)), format!("{} ms", fmt_ms(r.max)), format!("{hz:.0} Hz"))
+            },
+        );
+        let cols = [("DEFAULT", min, MID), ("FINEST", max, MID), ("TICK RATE", hz, HI)];
+        let cw = (right - x) / 3.0;
+        let (lt, vt) = (top + 89.0, top + 104.0);
+        let bottom = top + DIAL_M + 2.0 * DIAL_R;
+        for (i, (name, v, c)) in cols.iter().enumerate() {
+            let l = x + cw * i as f32;
+            if i > 0 {
+                let sx = l.round() + 0.5;
+                self.line(pt(sx, lt + 1.0), pt(sx, bottom), 1.0, rgb(RULE));
+            }
+            self.text(name, &self.fmts.cap, l + 12.0, lt, cw - 14.0, LO);
+            self.text(v, &self.fmts.sub, l + 12.0, vt, cw - 14.0, *c);
         }
     }
 
-    unsafe fn paint_arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, c: D2D1_COLOR_F) {
-        // Segmentos cortos: barato y sin geometrías que crear.
-        let n = (((a1 - a0) / (PI / 60.0)).ceil() as usize).max(1);
-        let b = self.color(c);
-        let mut prev = pt(cx + a0.cos() * r, cy + a0.sin() * r);
-        for s in 1..=n {
-            let a = a0 + (a1 - a0) * s as f32 / n as f32;
-            let p = pt(cx + a.cos() * r, cy + a.sin() * r);
-            self.rt.DrawLine(prev, p, b, 1.0, None);
-            prev = p;
+    /// Pantalla de siete segmentos de `cells` cifras, alineada a la derecha
+    /// en `right`, con cifras de `h` de alto desde `top`. Se ven todos los
+    /// segmentos, apagados; los de `s` (cifras, '-' y '.') se encienden en
+    /// `lit`, con halo si `glow`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn seven_seg(&self, s: &str, cells: usize, right: f32, top: f32, h: f32, lit: u32, glow: bool) {
+        let mut shown: Vec<(u8, bool)> = Vec::new();
+        for ch in s.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                shown.push((SEVEN[d as usize], false));
+            } else if ch == '-' {
+                shown.push((SEVEN_DASH, false));
+            } else if let (Some(last), '.') = (shown.last_mut(), ch) {
+                last.1 = true;
+            }
+        }
+        // Las cifras que sobran, a la izquierda y apagadas.
+        let pad = cells.saturating_sub(shown.len());
+        let all: Vec<(u8, bool)> = std::iter::repeat_n((0, false), pad).chain(shown).collect();
+        let w = h * 0.52;
+        let sw = h * 0.11;
+        let pitch = w + h * 0.25;
+        // Cursiva de 7°, como en las pantallas de verdad.
+        let slant = 0.12;
+        let e = sw / 2.0 + h * 0.04;
+        let (xl, xr, yt, ym, yb) = (sw / 2.0, w - sw / 2.0, sw / 2.0, h / 2.0, h - sw / 2.0);
+        let segs = [
+            ((xl + e, yt), (xr - e, yt)),
+            ((xr, yt + e), (xr, ym - e)),
+            ((xr, ym + e), (xr, yb - e)),
+            ((xl + e, yb), (xr - e, yb)),
+            ((xl, ym + e), (xl, yb - e)),
+            ((xl, yt + e), (xl, ym - e)),
+            ((xl + e, ym), (xr - e, ym)),
+        ];
+        let left = right - pitch * all.len() as f32;
+        let off = mix(FACE, lit, 0.09);
+        // Tres pasadas: los apagados, el halo de los encendidos y estos.
+        for pass in 0..3 {
+            for (i, &(mask, dp)) in all.iter().enumerate() {
+                let x0 = left + pitch * i as f32;
+                let p = |(x, y): (f32, f32)| pt(x0 + x + (h - y) * slant, top + y);
+                for k in 0..8 {
+                    let is_on = if k < 7 { mask & (1 << k) != 0 } else { dp };
+                    let (c, width) = match (pass, is_on) {
+                        (0, false) => (off, sw),
+                        (1, true) if glow => (rgba(lit, 0.16), sw * 2.6),
+                        (2, true) => (rgb(lit), sw),
+                        _ => continue,
+                    };
+                    if let Some(&(a, b)) = segs.get(k) {
+                        self.rt.DrawLine(p(a), p(b), self.color(c), width, &self.round);
+                    } else {
+                        // El punto, en el hueco tras la cifra, al pie.
+                        let d = p((w + (pitch - w) / 2.0, yb));
+                        self.rt.FillEllipse(&circle(d.X, d.Y, width * 0.62), self.color(c));
+                    }
+                }
+            }
         }
     }
 }
@@ -2083,8 +2491,45 @@ fn fmt_ms(units: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        dial_angle, layout, slot, toggle_keys, visible, Item, Key, Open, ITEMS, OCTAVES, START, SWEEP, TOGGLES,
+        column, content_w, dial_angle, fold_of, layout, slot, toggle_keys, visible, Col, Fold, Item, Key, Open, ITEMS,
+        OCTAVES, PAD, START, SWEEP, TOGGLES,
     };
+
+    /// Los márgenes de fuera valen `PAD` por todas partes: "Advanced
+    /// settings" queda centrada entre su placa y el pie de la ventana, y con
+    /// System abierto su placa acaba donde la barra, a `PAD` del pie.
+    #[test]
+    fn outer_margins_are_symmetric() {
+        // Tinta (medida en pantalla, a 100 %): el rótulo de una sección va de
+        // la fila `t + 11` a `b - 10`; el de un plegable, de `mid - 5` a
+        // `mid + 6`.
+        let closed = Open::default();
+        let (rows, h) = layout(closed);
+        // Arriba: `PAD` hasta "PERFORMANCE" y 9 px de ella a la placa.
+        assert!((rows[0].0 + 11.0 - PAD).abs() < 0.5, "arriba {}", rows[0].0 + 11.0);
+        let head_gap = rows[1].0 - (rows[0].1 - 9.0);
+        // Abajo, el reflejo: 9 px de la placa a "Advanced settings" y `PAD`
+        // hasta el pie.
+        let adv = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Advanced, _))).unwrap_or(0);
+        let mid = f32::midpoint(rows[adv].0, rows[adv].1);
+        assert!((mid - 5.0 - rows[adv - 1].1 - head_gap).abs() < 0.5, "hueco {head_gap}, regla {mid}");
+        assert!((h - (mid + 7.0) - PAD).abs() < 0.5, "regla {mid}, alto {h}");
+
+        // Con System abierto, su placa queda a `PAD` (±1) del pie.
+        let system = Open { system: true, ..closed };
+        let (rows, h_sys) = layout(system);
+        let side = (0..ITEMS.len()).filter(|&i| column(i) == Col::Side);
+        let side_bottom = side.map(|i| rows[i].1).fold(0.0, f32::max);
+        assert!((h_sys - side_bottom - PAD).abs() <= 1.0, "panel {side_bottom}, alto {h_sys}");
+
+        // Con Advanced abierto, el enlace del final va igual que la regla.
+        let adv_open = Open { advanced: true, ..closed };
+        let (rows, h_adv) = layout(adv_open);
+        let link = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Saved, _))).unwrap_or(0);
+        let mid = f32::midpoint(rows[link].0, rows[link].1);
+        assert!((mid - 5.0 - rows[link - 1].1 - head_gap).abs() < 0.5);
+        assert!((h_adv - (mid + 7.0) - PAD).abs() < 0.5);
+    }
 
     #[test]
     fn dial_is_logarithmic_in_octaves() {
@@ -2111,10 +2556,14 @@ mod tests {
         // Todo desplegado puede no caber en pantallas bajas: entonces la
         // ventana se queda en el alto de la pantalla y se desplaza con la
         // rueda. Aun así, que no pase de unos 1150 px.
-        let all = Open { advanced: true, saved: true, custom: true };
+        let all = Open { advanced: true, saved: true, system: false, custom: true };
         let (rows, h) = layout(all);
         assert_eq!(rows.len(), ITEMS.len());
-        assert!(rows.windows(2).all(|w| w[0].1 <= w[1].0));
+        // En cada columna, las filas van una tras otra sin pisarse.
+        for col in [Col::Main, Col::Side] {
+            let mine: Vec<_> = (0..ITEMS.len()).filter(|&i| column(i) == col).map(|i| rows[i]).collect();
+            assert!(mine.windows(2).all(|w| w[0].1 <= w[1].0));
+        }
         assert!(h < 1150.0, "alto {h}");
     }
 
@@ -2122,22 +2571,47 @@ mod tests {
     fn folds_start_closed_and_hide_their_items() {
         let closed = Open::default();
         let (rows, h_closed) = layout(closed);
-        // Rendimiento siempre a la vista; Widget y System, plegados.
         assert!(matches!(ITEMS[0], Item::Section("PERFORMANCE")));
-        // Todo lo que va tras "Advanced settings" está oculto, también el
-        // plegable de dónde se guardan los ajustes.
-        let first_fold = ITEMS.iter().position(|it| matches!(it, Item::Expander(..))).unwrap_or(0);
+        // Plegado, solo se ve Performance, "Advanced settings" y la barra
+        // lateral de System.
         for (i, row) in rows.iter().enumerate() {
-            let hidden = i > first_fold;
+            let always = matches!(ITEMS[i], Item::Expander(Fold::Advanced | Fold::System, _));
+            let hidden = fold_of(i).is_some() && !always;
             assert_eq!(!visible(i, closed), hidden, "elemento {i}");
-            assert_eq!(row.1 - row.0 < 0.5, hidden, "elemento {i}");
+            if column(i) != Col::Rail {
+                assert_eq!(row.1 - row.0 < 0.5, hidden, "elemento {i}");
+            }
         }
         // Plegada (como se abre) cabe en cualquier pantalla de 768 px.
         assert!(h_closed < 450.0, "alto plegado {h_closed}");
-        let (_, h_adv) = layout(Open { advanced: true, saved: false, custom: false });
-        let (_, h_saved) = layout(Open { advanced: true, saved: true, custom: false });
-        let (_, h_saved_only) = layout(Open { advanced: false, saved: true, custom: false });
+        let open = |advanced, saved, system| Open { advanced, saved, system, custom: false };
+        let (_, h_adv) = layout(open(true, false, false));
+        let (_, h_saved) = layout(open(true, true, false));
+        let (_, h_saved_only) = layout(open(false, true, false));
         assert!(h_adv > h_closed + 300.0 && h_saved > h_adv);
         assert!((h_saved_only - h_closed).abs() < 0.5);
+    }
+
+    #[test]
+    fn system_opens_sideways_without_growing_much() {
+        let closed = Open::default();
+        let system = Open { system: true, ..closed };
+        let (rows, h) = layout(system);
+        // Todo System va en el panel lateral, empezando arriba.
+        let side: Vec<usize> = (0..ITEMS.len()).filter(|&i| column(i) == Col::Side).collect();
+        assert!(side.iter().all(|&i| visible(i, system)));
+        assert!(side.iter().any(|&i| matches!(ITEMS[i], Item::Section("SYSTEM"))));
+        assert!((rows[side[0]].0 - rows[0].0).abs() < 0.5);
+        // Crece hacia el lado; de alto, nada: el panel cabe en la ventana
+        // plegada.
+        assert!(content_w(system) > content_w(closed) + 400.0);
+        let (closed_rows, h_closed) = layout(closed);
+        assert!((h - h_closed).abs() < 0.5, "alto con System {h}, plegada {h_closed}");
+        // La barra mide lo mismo abra lo que se abra.
+        let rail = (0..ITEMS.len()).find(|&i| column(i) == Col::Rail).unwrap_or(0);
+        let (rows_adv, _) = layout(Open { advanced: true, ..closed });
+        assert_eq!(rows_adv[rail], closed_rows[rail]);
+        assert_eq!(rows[rail], closed_rows[rail]);
+        assert!(closed_rows[rail].1 - closed_rows[rail].0 > 200.0);
     }
 }

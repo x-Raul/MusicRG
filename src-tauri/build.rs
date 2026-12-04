@@ -10,6 +10,7 @@ const ICON_PX: u32 = 16;
 
 fn main() {
     menu_icons();
+    tap_dll();
     // La página de Apple Music (remota) solo puede llamar a estos comandos;
     // el permiso se concede en capabilities/apple-music.json.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
@@ -18,6 +19,35 @@ fn main() {
         "pins",
     ])))
     .expect("tauri-build");
+}
+
+/// Compila `tap/` (la DLL de "Transparent taskbar" que se carga en
+/// Explorer) en su propia carpeta y la deja en `OUT_DIR/musicrg_tap.dll`,
+/// que `taskbar.rs` lleva dentro del ejecutable.
+fn tap_dll() {
+    println!("cargo:rerun-if-changed=tap/src");
+    println!("cargo:rerun-if-changed=tap/Cargo.toml");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let dll = out.join("musicrg_tap.dll");
+    if std::env::var("CARGO_CFG_WINDOWS").is_err() {
+        // Fuera de Windows no se usa: basta con que exista.
+        std::fs::write(&dll, []).expect("escribir DLL vacía");
+        return;
+    }
+    let target = out.join("tap-target");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // Siempre en release (y con su perfil: pequeña): va dentro de Explorer.
+    let status = std::process::Command::new(cargo)
+        .args(["build", "--release", "--manifest-path", "tap/Cargo.toml", "--target-dir"])
+        .arg(&target)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .status()
+        .expect("lanzar cargo para tap/");
+    assert!(status.success(), "no se pudo compilar tap/");
+    std::fs::copy(target.join("release").join("musicrg_tap.dll"), &dll).expect("copiar musicrg_tap.dll");
 }
 
 /// Rasteriza `icons/menu/*.svg` a RGBA de 16×16 (sin premultiplicar) en

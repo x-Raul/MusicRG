@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "musicrg"
-version = "2.3.0"
+version = "3.0.0"
 dependencies = [
  "resvg",
  "serde_json",

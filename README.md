@@ -58,7 +58,7 @@ Para desinstalarla: *Configuración → Aplicaciones → MusicRG → Desinstalar
 | Abrir la app | Carga Apple Music. Inicias sesión con tu Apple ID como en la web, y la sesión se queda guardada. |
 | Cerrar la ventana (✕) | La ventana se esconde en la bandeja del sistema y **la música sigue sonando**. |
 | Clic izquierdo en el icono de la bandeja | Vuelve a mostrar la ventana y la pone delante. |
-| Clic derecho en el icono de la bandeja | Abre un menú con **Play / Pause**, **Next**, **Previous**, **Pinned** (tus elementos de *Destacar*, para ponerlos a sonar), **Widget ›** (Taskbar widget, Show other apps, Flat audio bars y Caps Lock toast), **Screen & power ›** (Keep PC awake y los minutos de Screen care, u Off), **Always on top**, **Settings…** (donde también está Start with Windows), **Check for updates**, **Show MusicRG** y **Quit**. |
+| Clic derecho en el icono de la bandeja | Abre un menú con **Play / Pause**, **Next**, **Previous**, **Pinned** (tus elementos de *Destacar*, para ponerlos a sonar), **Widget ›** (Taskbar widget, Show other apps, Flat audio bars, Caps Lock toast y el fondo de la barra: Windows, Clear o Blur), **Screen & power ›** (Keep PC awake y los minutos de Screen care, u Off), **Always on top**, **Settings…** (donde también está Start with Windows), **Check for updates**, **Show MusicRG** y **Quit**. |
 | Iniciar con Windows | Al arrancar el PC solo se encienden el widget, el aviso de Bloq Mayús y la bandeja (unos 5 MB). Apple Music se carga cuando abres la ventana o eliges algo de **Pinned**. |
 | Clic en el widget de la barra de tareas | Muestra la ventana de MusicRG. |
 | Chincheta de la barra de la ventana (o **Always on top** en la bandeja) | La ventana se queda por encima de las demás, para usarla de minirreproductor. Mientras está maximizada no se aplica. |
@@ -123,6 +123,8 @@ Clic derecho en el icono de la bandeja → submenú **Widget** (**Taskbar widget
 Arriba muestra lo que suena (lo mismo que el widget, recortado para que el menú no se ensanche). Luego vienen los controles, **Pinned**, el submenú **Widget**, las opciones con casilla y, al final, actualizar, mostrar y salir. **Keep PC awake** impide que el PC se suspenda y que se apague la pantalla mientras esté marcada.
 
 **Always on top** deja la ventana por encima de las demás; es lo mismo que la chincheta junto a minimizar. Si la maximizas se suspende, y vuelve al restaurarla. Ojo: con la opción activa también tapa juegos en «ventana sin bordes».
+
+**Taskbar background** cambia el fondo de la barra de tareas de Windows 11, como TranslucentTB. Tiene tres opciones: **Windows** (la de siempre), **Clear** (sin fondo: se ve el escritorio o la ventana de detrás tal cual) y **Blur** (vidrio esmerilado: lo de detrás desenfocado y sin el tinte gris, con la línea fina de arriba). Desde Windows 11 22H2 ese fondo lo pinta Explorer con XAML y ni el registro (`TaskbarAcrylicOpacity`) ni las APIs de ventana llegan a él. Por eso MusicRG carga en Explorer una DLL pequeña (unos 150 KB, `tap/`) con la interfaz de diagnóstico XAML de Windows, la misma que usa Visual Studio. En Clear pone a 0 la opacidad del rectángulo de fondo; en Blur quita el tinte al pincel acrílico que ya usa Windows, así que el desenfoque lo hace el propio sistema. No tiene hilos ni temporizadores y no gasta CPU. Si Explorer se reinicia, MusicRG la vuelve a cargar sola. Al volver a **Windows** o salir de MusicRG, la barra queda como siempre; la DLL se queda cargada sin hacer nada hasta que Explorer se reinicia. Está en **Settings → Advanced settings → System → Taskbar background** y al final del submenú **Widget** de la bandeja. Algunos antivirus avisan al cargar código en Explorer.
 
 **Screen care** cuida pantallas OLED/LED: si pasas 10 minutos sin tocar ratón ni teclado, apaga la pantalla (como el botón del monitor). La música sigue sonando y se enciende otra vez al mover el ratón o pulsar una tecla. No la apaga si hay algo a pantalla completa (vídeo, juego, presentación). Funciona también con **Keep PC awake** marcado: así el PC no se suspende pero la pantalla descansa. Se activa y se eligen los minutos (5, 10, 15, 30 o 60) en **Settings → Advanced settings → System → Screen care**; se aplica al momento. También se puede poner otro valor a mano en `%APPDATA%\MusicRG\settings.json` con `"screen_off_minutes"` (de 1 a 240).
 
@@ -277,6 +279,7 @@ MusicRG/
    │  └─ shell.js            # Script de página: CSS, modo reposo, controles
    ├─ capabilities/
    │  └─ apple-music.json    # music.apple.com solo puede llamar a now_playing
+   ├─ tap/                   # DLL de Taskbar background (se carga en Explorer; la compila build.rs)
    └─ src/
       ├─ main.rs             # Ventana del reproductor y comandos de la página
       ├─ tray.rs             # Menú de la bandeja y su cabecera
@@ -284,6 +287,7 @@ MusicRG/
       ├─ awake.rs            # Keep PC awake (petición de energía de Windows)
       ├─ on_top.rs           # Always on top (chincheta y casilla de la bandeja)
       ├─ screen.rs           # Screen care (apaga la pantalla tras N min sin actividad)
+      ├─ taskbar.rs          # Taskbar background: Clear / Blur (carga tap/ en Explorer)
       ├─ timer.rs            # Timer resolution 0,5 ms y modo global (registro)
       ├─ panel.rs            # Ventana de ajustes nativa (Direct2D)
       ├─ player.rs           # Qué web abre el reproductor y descargarlo si no se usa
@@ -423,6 +427,7 @@ powershell -File scripts/publish.ps1
 | --- | --- |
 | `%LOCALAPPDATA%\com.xraul.musicrg\` | Perfil de WebView2: cookies, sesión de Apple ID, caché. |
 | `%APPDATA%\MusicRG\theme.css` | Tu tema personalizado (solo si lo creas). |
+| `%LOCALAPPDATA%\MusicRG\musicrg_tap-<huella>.dll` | La DLL de Taskbar background, que Explorer carga (solo si eliges Clear o Blur). |
 | `%APPDATA%\MusicRG\settings.json` | Opciones de la bandeja (widget, aviso de Bloq Mayús, Keep PC awake, Screen care, Always on top...), la última lista de Pinned, y `widget_offset` y `screen_off_minutes` si los pones. |
 
 Para **cerrar sesión del todo** o empezar de cero: sal de MusicRG desde la bandeja y borra `%LOCALAPPDATA%\com.xraul.musicrg\`. Desinstalar la app no borra estas carpetas.

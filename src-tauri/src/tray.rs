@@ -18,8 +18,8 @@ use crate::menu_icons::{dark_menu, image, Icon};
 use crate::overlay::{NowPlaying, Overlay};
 use crate::panel::{self, Change, Key};
 use crate::settings::Player;
-use crate::settings::{self, Settings, SCREEN_MINUTES};
-use crate::{autostart, awake, on_top, player, screen, show, timer, updater};
+use crate::settings::{self, Settings, TaskbarStyle, SCREEN_MINUTES};
+use crate::{autostart, awake, on_top, player, screen, show, taskbar, timer, updater};
 
 /// Máximo de caracteres de la cabecera, contando la elipsis: no más ancha
 /// que "Show other apps in widget", para que el menú no se ensanche.
@@ -209,12 +209,23 @@ fn play_pin(app: &AppHandle, i: usize) {
     }
 }
 
+/// Texto de cada opción del fondo de la barra en el menú.
+fn taskbar_label(t: TaskbarStyle) -> &'static str {
+    match t {
+        TaskbarStyle::Off => "Taskbar: Windows",
+        TaskbarStyle::Clear => "Taskbar: Clear",
+        TaskbarStyle::Blur => "Taskbar: Blur",
+    }
+}
+
 /// Casillas de ajustes del menú de la bandeja.
 struct Toggles {
     widget: CheckMenuItem<Wry>,
     others: CheckMenuItem<Wry>,
     flat: CheckMenuItem<Wry>,
     caps: CheckMenuItem<Wry>,
+    /// Fondo de la barra de tareas, como opciones (`TaskbarStyle::ALL`).
+    taskbar: Vec<CheckMenuItem<Wry>>,
     keep_awake: CheckMenuItem<Wry>,
     /// "Screen care" como opciones: Off y luego `SCREEN_MINUTES`.
     screen: Vec<CheckMenuItem<Wry>>,
@@ -229,6 +240,11 @@ impl Toggles {
             others: check("others", "Show other apps in widget", prefs.others)?,
             flat: check("flat", "Flat audio bars", prefs.flat)?,
             caps: check("caps", "Caps Lock toast", prefs.caps)?,
+            taskbar: TaskbarStyle::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, t)| check(&format!("taskbar:{i}"), taskbar_label(*t), false))
+                .collect::<tauri::Result<_>>()?,
             keep_awake: check("keep_awake", "Keep PC awake", prefs.keep_awake)?,
             screen: std::iter::once(0)
                 .chain(SCREEN_MINUTES)
@@ -273,6 +289,9 @@ impl Toggles {
         for (i, item) in self.screen.iter().enumerate() {
             let _ = item.set_checked(i == cur);
         }
+        for (item, t) in self.taskbar.iter().zip(TaskbarStyle::ALL) {
+            let _ = item.set_checked(t == s.taskbar);
+        }
     }
 }
 
@@ -312,6 +331,7 @@ fn apply_settings(app: &AppHandle, prefs: Settings) {
     overlay.set_flat(prefs.flat);
     awake::set(prefs.keep_awake);
     screen::set(prefs.screen_care, settings::screen_off_minutes());
+    taskbar::set(prefs.taskbar);
     on_top::set(app, prefs.on_top);
     timer::set_mode(prefs.timer);
     player::set_enabled(prefs.free_idle);
@@ -380,6 +400,10 @@ pub fn open_settings(app: &AppHandle) {
                         player::reload(&writer);
                     }
                 }
+                Change::Taskbar(style) => {
+                    prefs.taskbar = style;
+                    apply_settings(&writer, prefs);
+                }
                 Change::ScreenCare(on, minutes) => {
                     settings::set_screen_off_minutes(state.dir.as_deref(), minutes);
                     prefs.screen_care = on;
@@ -439,7 +463,11 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
         &toggles.flat,
         &PredefinedMenuItem::separator(app)?,
         &toggles.caps,
+        &PredefinedMenuItem::separator(app)?,
     ])?;
+    for item in &toggles.taskbar {
+        widget_menu.append(item)?;
+    }
     let power_menu =
         Submenu::with_id_and_icon(app, "power_menu", "Screen & power", true, Some(image(Icon::Power, dark)))?;
     power_menu.append(&toggles.keep_awake)?;
@@ -494,7 +522,10 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "show" => show(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                taskbar::restore();
+                app.exit(0);
+            }
             "update" => updater::on_click(app),
             "settings" => open_settings(app),
             "autostart" => {
@@ -517,6 +548,15 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
                         settings::set_screen_off_minutes(dir.as_deref(), m);
                     }
                     prefs.screen_care = m > 0;
+                    apply_settings(app, prefs);
+                    app.state::<Checks>().toggles.show(prefs);
+                    panel::refresh();
+                }
+            }
+            id if id.starts_with("taskbar:") => {
+                if let Some(&style) = id[8..].parse::<usize>().ok().and_then(|i| TaskbarStyle::ALL.get(i)) {
+                    let mut prefs = *lock(&app.state::<Prefs>().cur);
+                    prefs.taskbar = style;
                     apply_settings(app, prefs);
                     app.state::<Checks>().toggles.show(prefs);
                     panel::refresh();

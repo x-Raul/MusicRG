@@ -13,6 +13,7 @@ mod panel;
 mod player;
 mod screen;
 mod settings;
+mod taskbar;
 mod timer;
 mod tray;
 mod updater;
@@ -153,6 +154,7 @@ fn main() {
             awake::set(prefs.keep_awake);
             on_top::init(prefs.on_top);
             screen::set(prefs.screen_care, settings::screen_off_minutes());
+            taskbar::set(prefs.taskbar);
             timer::set_mode(prefs.timer);
             // Los ajustes vigentes existen antes que el reproductor (que lee
             // de ellos qué web abrir) y que el menú.

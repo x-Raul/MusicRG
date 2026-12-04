@@ -30,6 +30,30 @@ impl TimerMode {
     }
 }
 
+/// Cómo se pinta la barra de tareas de Windows (`taskbar.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskbarStyle {
+    /// Como la pinta Windows.
+    #[default]
+    Off,
+    /// Sin fondo: se ve lo que hay detrás tal cual.
+    Clear,
+    /// Vidrio esmerilado: lo de detrás desenfocado, sin el tinte gris.
+    Blur,
+}
+
+impl TaskbarStyle {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Clear, Self::Blur];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Clear => "clear",
+            Self::Blur => "blur",
+        }
+    }
+}
+
 /// Qué web abre el reproductor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Player {
@@ -86,6 +110,8 @@ pub struct Settings {
     pub screen_care: bool,
     /// Ventana del reproductor siempre por encima de las demás.
     pub on_top: bool,
+    /// Fondo de la barra de tareas de Windows.
+    pub taskbar: TaskbarStyle,
     pub timer: TimerMode,
     /// Con el reproductor cerrado y nada sonando un rato, se descarga entero.
     pub free_idle: bool,
@@ -102,6 +128,7 @@ impl Default for Settings {
             keep_awake: false,
             screen_care: false,
             on_top: false,
+            taskbar: TaskbarStyle::Off,
             timer: TimerMode::Off,
             free_idle: true,
             player: Player::AppleMusic,
@@ -174,6 +201,10 @@ fn from_json(v: &Value) -> Settings {
         None if v["timer_resolution"].as_bool() == Some(true) => TimerMode::Always,
         None => d.timer,
     };
+    let taskbar = v["taskbar_style"]
+        .as_str()
+        .and_then(|s| TaskbarStyle::ALL.into_iter().find(|t| t.key() == s))
+        .unwrap_or(d.taskbar);
     let player = v["player"].as_str().and_then(|s| Player::ALL.into_iter().find(|p| p.key() == s)).unwrap_or(d.player);
     Settings {
         widget: flag("widget", d.widget),
@@ -183,6 +214,7 @@ fn from_json(v: &Value) -> Settings {
         keep_awake: flag("keep_awake", d.keep_awake),
         screen_care: flag("screen_care", d.screen_care),
         on_top: flag("always_on_top", d.on_top),
+        taskbar,
         timer,
         free_idle: flag("free_memory_when_idle", d.free_idle),
         player,
@@ -198,6 +230,7 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["keep_awake"] = json!(s.keep_awake);
         v["screen_care"] = json!(s.screen_care);
         v["always_on_top"] = json!(s.on_top);
+        v["taskbar_style"] = json!(s.taskbar.key());
         v["timer_mode"] = json!(s.timer.key());
         v["free_memory_when_idle"] = json!(s.free_idle);
         v["player"] = json!(s.player.key());
@@ -257,7 +290,9 @@ fn update(dir: &std::path::Path, f: impl FnOnce(&mut Value)) {
 mod tests {
     use serde_json::json;
 
-    use super::{clean_url, from_json, minutes_from_json, Player, Settings, TimerMode, SCREEN_OFF_DEFAULT};
+    use super::{
+        clean_url, from_json, minutes_from_json, Player, Settings, TaskbarStyle, TimerMode, SCREEN_OFF_DEFAULT,
+    };
 
     #[test]
     fn missing_keys_use_defaults() {
@@ -270,13 +305,14 @@ mod tests {
         let v = json!({
             "widget": false, "caps_lock_toast": false, "other_apps": false,
             "flat_bars": true, "keep_awake": true, "screen_care": true,
-            "always_on_top": true, "timer_mode": "auto",
+            "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
             "free_memory_when_idle": false, "player": "off",
         });
         let s = from_json(&v);
         assert!(
             !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top && !s.free_idle
         );
+        assert_eq!(s.taskbar, TaskbarStyle::Blur);
         assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
     }

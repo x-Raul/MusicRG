@@ -1,6 +1,6 @@
 [package]
 name = "musicrg"
-version = "2.3.0"
+version = "3.0.0"
 description = "Reproductor ligero de Apple Music para Windows"
 license-file = "../LICENSE"
 publish = false

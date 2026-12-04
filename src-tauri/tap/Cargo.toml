@@ -1,0 +1,38 @@
+[package]
+name = "musicrg_tap"
+version = "1.0.0"
+description = "Barra de tareas transparente: se carga dentro de Explorer (XAML Diagnostics)"
+publish = false
+edition = "2021"
+
+# Crate aparte (no es miembro del proyecto principal): `build.rs` la compila
+# en su propia carpeta y el ejecutable la lleva dentro.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Escribe en %TEMP%\musicrg-tap.log los elementos que ve (solo para depurar).
+trace = []
+
+[dependencies]
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
