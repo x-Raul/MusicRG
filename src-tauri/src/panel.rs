@@ -645,6 +645,8 @@ struct Ui {
     global_busy: bool,
     global_failed: bool,
     res: Option<Res>,
+    /// La pantalla revolviendo cifras (ver `Scramble`).
+    scramble: Option<Scramble>,
     /// 0 = apagado, 1 = encendido, por interruptor (orden de `ITEMS`).
     anim: [f32; TOGGLES],
     /// Ángulo actual de la aguja (radianes).
@@ -858,6 +860,7 @@ impl Ui {
             global_busy: false,
             global_failed: false,
             res: timer::query(),
+            scramble: None,
             anim: [0.0; TOGGLES],
             needle: 0.0,
             fold_anim: [0.0; FOLDS.len()],
@@ -1020,6 +1023,25 @@ impl Ui {
         dial_angle(timer::ms(cur))
     }
 
+    /// Nueva lectura de la resolución. Si baja (más fina), la pantalla se
+    /// vuelve loca un instante con cifras al azar antes de enseñarla.
+    fn set_res(&mut self, res: Option<Res>) {
+        let now = std::time::Instant::now();
+        match &mut self.scramble {
+            // Ya revolviendo desde el clic: llegó la lectura nueva, a pararse.
+            Some(sc) if sc.settle.is_none() && res != self.res => sc.settle = Some(now),
+            Some(_) => {}
+            None => {
+                if let (Some(old), Some(new)) = (self.res, res) {
+                    if new.cur < old.cur && !self.still {
+                        self.scramble = Some(Scramble { start: now, settle: Some(now) });
+                    }
+                }
+            }
+        }
+        self.res = res;
+    }
+
     /// Pulsar el elemento `idx` de `ITEMS`. `x` (en DIP) dice qué segmento
     /// de un selector; sin él, el selector pasa a la opción siguiente.
     unsafe fn activate(&mut self, idx: usize, x: Option<f32>) {
@@ -1071,9 +1093,13 @@ impl Ui {
             Pick::Timer => {
                 let mode = TimerMode::ALL[i];
                 self.vals.prefs.timer = mode;
+                // Desde el clic la pantalla revuelve cifras hasta que llegue
+                // la resolución nueva (`step` la vigila en cada fotograma).
+                if !self.still {
+                    self.scramble = Some(Scramble { start: std::time::Instant::now(), settle: None });
+                }
                 (self.hooks.write)(Change::Timer(mode));
-                // La petición se aplica al momento; la aguja la sigue ya.
-                self.res = timer::query();
+                self.set_res(timer::query());
             }
             Pick::Player => {
                 let p = Player::ALL[i];
@@ -1255,6 +1281,22 @@ impl Ui {
         // Seguimiento exponencial: ~90 % del camino en 120 ms.
         let k = 1.0 - (-dt / 0.052).exp();
         let mut done = true;
+        if let Some(sc) = self.scramble {
+            match sc.settle {
+                None => {
+                    // Esperando la resolución nueva: se mira en cada fotograma
+                    // y, si no cambia (otra app ya pedía esa), se para igual.
+                    let res = timer::query();
+                    if res != self.res || sc.start.elapsed().as_secs_f32() > SCRAMBLE_WAIT {
+                        self.res = res;
+                        self.scramble = Some(Scramble { settle: Some(std::time::Instant::now()), ..sc });
+                    }
+                    done = false;
+                }
+                Some(t) if t.elapsed().as_secs_f32() < SCRAMBLE_S => done = false,
+                Some(_) => self.scramble = None,
+            }
+        }
         let keys: Vec<Key> = toggle_keys().collect();
         for (i, key) in keys.into_iter().enumerate() {
             let t = f32::from(u8::from(self.value(key)));
@@ -1372,7 +1414,7 @@ impl Ui {
                 T_POLL => {
                     let res = timer::query();
                     if res != self.res {
-                        self.res = res;
+                        self.set_res(res);
                         self.animate();
                     }
                 }
@@ -1380,7 +1422,7 @@ impl Ui {
             },
             WM_REFRESH => {
                 self.vals = (self.hooks.read)();
-                self.res = timer::query();
+                self.set_res(timer::query());
                 self.animate();
             }
             WM_COMMAND => {
@@ -1572,6 +1614,32 @@ const START: f32 = 150.0 * PI / 180.0;
 /// medio).
 const SEVEN: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
 const SEVEN_DASH: u8 = 0x40;
+/// Revuelta de la pantalla al bajar la resolución: todas las cifras dan
+/// vueltas `SCRAMBLE_HOLD` s y luego se paran una cada `SCRAMBLE_STEP` s; cambian
+/// cada `SCRAMBLE_FRAME` s.
+const SCRAMBLE_HOLD: f32 = 0.1;
+const SCRAMBLE_STEP: f32 = 0.035;
+const SCRAMBLE_FRAME: f32 = 0.025;
+const SCRAMBLE_S: f32 = SCRAMBLE_HOLD + SCRAMBLE_STEP * 5.0;
+/// Lo más que espera revolviendo a que cambie la resolución tras un clic.
+const SCRAMBLE_WAIT: f32 = 1.5;
+
+/// Cifras al azar en la pantalla: desde `start` cambian cada fotograma; desde
+/// `settle` (cuando ya se sabe la lectura nueva) se van parando.
+#[derive(Clone, Copy)]
+struct Scramble {
+    start: std::time::Instant,
+    settle: Option<std::time::Instant>,
+}
+
+/// Número pseudoaleatorio a partir de dos enteros (sin estado).
+fn noise(a: u32, b: u32) -> u32 {
+    let mut x = a.wrapping_mul(0x9e37_79b9) ^ b.wrapping_mul(0x85eb_ca6b) ^ 0x2545_f491;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    x
+}
 
 /// Ángulo (en coordenadas de pantalla: y hacia abajo) para `ms` milisegundos.
 fn dial_angle(ms: f32) -> f32 {
@@ -2382,7 +2450,7 @@ impl Ui {
         if on {
             self.rt.FillEllipse(&circle(lx - 1.0, ly - 1.0, 1.0), self.color(rgba(HI, 0.6)));
         }
-        let lamp = if on { "MusicRG request on" } else { "No request from MusicRG" };
+        let lamp = if on { "RG Request On" } else { "RG Request Off" };
         self.text(lamp, &self.fmts.sub, x + 15.0, top + 4.0, right - x - 15.0, LO);
 
         // Pantalla: una ventana hundida con la resolución actual en siete
@@ -2396,7 +2464,12 @@ impl Ui {
         let d_top = f32::midpoint(dt, db) - h / 2.0;
         self.text("ms", &self.fmts.unit, right - 12.0 - unit_w, d_top + h - 14.0, unit_w + 2.0, LO);
         let value = self.res.map_or_else(|| "-.---".to_owned(), |r| fmt_ms(r.cur));
-        self.seven_seg(&value, 5, right - 12.0 - unit_w - 6.0, d_top, h, if on { ACCENT } else { MID }, on);
+        let lit = if on { ACCENT } else { MID };
+        let scramble = self.scramble.map(|sc| {
+            let frame = (sc.start.elapsed().as_secs_f32() / SCRAMBLE_FRAME) as u32;
+            (frame, sc.settle.map(|t| t.elapsed().as_secs_f32()))
+        });
+        self.seven_seg(&value, 5, right - 12.0 - unit_w - 6.0, d_top, h, lit, on, scramble);
 
         // Datos del sistema: tres columnas grabadas, separadas por rayas.
         let (min, max, hz) = self.res.map_or_else(
@@ -2424,9 +2497,20 @@ impl Ui {
     /// Pantalla de siete segmentos de `cells` cifras, alineada a la derecha
     /// en `right`, con cifras de `h` de alto desde `top`. Se ven todos los
     /// segmentos, apagados; los de `s` (cifras, '-' y '.') se encienden en
-    /// `lit`, con halo si `glow`.
+    /// `lit`, con halo si `glow`. `scramble`: fotograma de cifras al azar y
+    /// segundos desde que empezaron a pararse (`None`: aún todas revueltas).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn seven_seg(&self, s: &str, cells: usize, right: f32, top: f32, h: f32, lit: u32, glow: bool) {
+    unsafe fn seven_seg(
+        &self,
+        s: &str,
+        cells: usize,
+        right: f32,
+        top: f32,
+        h: f32,
+        lit: u32,
+        glow: bool,
+        scramble: Option<(u32, Option<f32>)>,
+    ) {
         let mut shown: Vec<(u8, bool)> = Vec::new();
         for ch in s.chars() {
             if let Some(d) = ch.to_digit(10) {
@@ -2439,7 +2523,17 @@ impl Ui {
         }
         // Las cifras que sobran, a la izquierda y apagadas.
         let pad = cells.saturating_sub(shown.len());
-        let all: Vec<(u8, bool)> = std::iter::repeat_n((0, false), pad).chain(shown).collect();
+        let mut all: Vec<(u8, bool)> = std::iter::repeat_n((0, false), pad).chain(shown).collect();
+        // Revuelta: cada cifra pasa por números al azar y se queda en la suya,
+        // una tras otra de izquierda a derecha, como un marcador de estación.
+        if let Some((frame, settle)) = scramble {
+            let t = settle.unwrap_or(f32::NEG_INFINITY);
+            for (i, cell) in all.iter_mut().enumerate() {
+                if t < SCRAMBLE_HOLD + SCRAMBLE_STEP * i as f32 {
+                    cell.0 = SEVEN[(noise(frame, i as u32) % 10) as usize];
+                }
+            }
+        }
         let w = h * 0.52;
         let sw = h * 0.11;
         let pitch = w + h * 0.25;
