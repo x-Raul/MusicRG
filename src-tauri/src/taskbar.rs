@@ -78,8 +78,6 @@ mod imp {
 
     use super::{HWND_THREAD, WANTED};
 
-    /// La DLL, compilada por `build.rs` (crate `tap/`).
-    const DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/musicrg_tap.dll"));
     /// El mismo CLSID que `tap/src/lib.rs`.
     const CLSID_TAP: GUID = GUID::from_u128(0x7c3b_3d5a_2e4f_4b8e_9a61_3f5d_2c8b_9e14);
     /// Ventana de solo mensajes que crea la DLL dentro de Explorer.
@@ -210,25 +208,14 @@ mod imp {
         DefWindowProcW(h, m, wp, lp)
     }
 
-    /// `%LOCALAPPDATA%\MusicRG\musicrg_tap-<huella>.dll`. La huella sale del
-    /// contenido: una DLL nueva nunca choca con la que Explorer tenga
-    /// cargada (y bloqueada), ni se reutiliza una vieja por error.
+    /// `musicrg_tap.dll` junto al ejecutable: la instala el instalador (es un
+    /// recurso del bundle) y, en desarrollo, `tauri-build` la copia a
+    /// `target\<perfil>\`. MusicRG nunca escribe la DLL: un programa que
+    /// suelta un ejecutable en disco y lo mete en otro proceso es justo lo que
+    /// los antivirus toman por malware.
     fn dll_path() -> Option<std::path::PathBuf> {
-        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MusicRG");
-        let path = dir.join(format!("musicrg_tap-{:016x}.dll", fnv1a(DLL)));
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() == DLL.len() as u64) {
-            return Some(path);
-        }
-        std::fs::create_dir_all(&dir).ok()?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, DLL).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
-        Some(path)
-    }
-
-    /// FNV-1a de 64 bits: basta para distinguir versiones de la DLL.
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+        let path = std::env::current_exe().ok()?.parent()?.join("musicrg_tap.dll");
+        path.is_file().then_some(path)
     }
 
     type InitFn = unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, GUID, PCWSTR) -> HRESULT;

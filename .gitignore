@@ -2,4 +2,6 @@ node_modules/
 src-tauri/target/
 src-tauri/tap/target/
 src-tauri/gen/
+# La compila build.rs desde tap/ en cada build.
+src-tauri/resources/
 publish/

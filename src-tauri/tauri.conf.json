@@ -14,12 +14,18 @@
     "targets": [
       "nsis"
     ],
+    "publisher": "Raúl González",
+    "copyright": "Copyright (c) 2026 Raúl González. All rights reserved.",
     "icon": [
       "icons/icon.ico"
     ],
+    "resources": {
+      "resources/musicrg_tap.dll": "musicrg_tap.dll"
+    },
     "windows": {
       "nsis": {
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

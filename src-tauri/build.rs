@@ -21,14 +21,18 @@ fn main() {
     .expect("tauri-build");
 }
 
-/// Compila `tap/` (la DLL de "Transparent taskbar" que se carga en
-/// Explorer) en su propia carpeta y la deja en `OUT_DIR/musicrg_tap.dll`,
-/// que `taskbar.rs` lleva dentro del ejecutable.
+/// Compila `tap/` (la DLL de "Taskbar background" que se carga en Explorer)
+/// en su propia carpeta y la deja en `resources/musicrg_tap.dll`.
+/// `tauri.conf.json` la declara como recurso: el instalador la pone junto a
+/// `musicrg.exe` y `tauri-build` (más abajo) la copia a `target\<perfil>\`
+/// para desarrollo. Va aparte y no dentro del ejecutable: un .exe que lleva
+/// otro ejecutable dentro y lo suelta en disco parece malware a Defender.
 fn tap_dll() {
     println!("cargo:rerun-if-changed=tap/src");
     println!("cargo:rerun-if-changed=tap/Cargo.toml");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let dll = out.join("musicrg_tap.dll");
+    std::fs::create_dir_all("resources").expect("crear resources/");
+    let dll = Path::new("resources").join("musicrg_tap.dll");
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         // Fuera de Windows no se usa: basta con que exista.
         std::fs::write(&dll, []).expect("escribir DLL vacía");
