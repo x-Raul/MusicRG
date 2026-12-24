@@ -58,7 +58,7 @@ Copy-Item $exe.FullName, $sigFile $out -Force
 
 # latest.json: lo que consulta la app instalada. La URL apunta al release de
 # GitHub con la etiqueta v<versión>, como el que crea el workflow.
-$url = "https://github.com/x-Raul/MusicRG/releases/download/v$ver/$($exe.Name)"
+$url = "https://github.com/x-Raul/RGTools/releases/download/v$ver/$($exe.Name)"
 [ordered]@{
     version   = $ver
     notes     = "RG Tools v$ver"
