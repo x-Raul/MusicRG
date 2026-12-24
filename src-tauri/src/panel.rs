@@ -457,7 +457,7 @@ impl Pick {
             Self::Taskbar => &["Windows", "Clear", "Blur"],
             Self::Style => &["Classic", "Dynamic", "Pro"],
             // Los de `SEARCH_MINUTES`.
-            Self::Awake => &["1 min", "5 min", "10 min", "15 min", "30 min", "60 min"],
+            Self::Awake => &["Always", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::FreeIdle => &["Off", "Instant", "5 min", "10 min", "15 min", "30 min", "60 min"],
             // En el orden de `Accent::ALL`.
             Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows"],
@@ -2346,6 +2346,7 @@ impl Ui {
             (Pick::Taskbar, 0) => "As Windows paints it".into(),
             (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
             (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
+            (Pick::Awake, 0) => "Always in memory, ready from the moment RG starts".into(),
             (Pick::Awake, _) => format!("Stays in memory {} min after you close it", self.vals.search_minutes),
             (Pick::FreeIdle, 0) => "The player stays in memory when you close it".into(),
             (Pick::FreeIdle, 1) => "Closing the player stops the music and frees it".into(),

@@ -24,7 +24,8 @@ pub fn drive_letters() -> Vec<char> {
 }
 
 /// Registra Ctrl+Espacio. El índice no se carga hasta que se abre el
-/// buscador, y se suelta un rato después de cerrarlo.
+/// buscador, y se suelta un rato después de cerrarlo (con "Always" en los
+/// ajustes, se carga ya y no se suelta).
 pub fn spawn() {
     let engine = engine::Engine::new();
     ui::spawn(engine);

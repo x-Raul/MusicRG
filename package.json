@@ -2,7 +2,7 @@
   "name": "musicrg",
   "private": true,
   "license": "UNLICENSED",
-  "version": "4.1.1",
+  "version": "4.1.2",
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build"

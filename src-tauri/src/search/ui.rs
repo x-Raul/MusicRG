@@ -234,6 +234,7 @@ unsafe fn thread_main(engine: Arc<Engine>) {
     };
     UI.with(|u| *u.borrow_mut() = Some(ui));
     HWND_SEARCH.store(hwnd.0 as isize, Ordering::Release);
+    with_ui(|ui| ui.keep_ready());
     #[cfg(debug_assertions)]
     if std::env::var_os("MUSICRG_SEARCH_DEMO").is_some() {
         with_ui(|ui| {
@@ -266,13 +267,13 @@ pub fn awake_changed() {
 }
 
 /// Lo que siguen despiertos el índice y la IA con el buscador cerrado (los
-/// minutos de los ajustes); en desarrollo, `MUSICRG_SEARCH_SLEEP_SECS` lo acorta.
-fn sleep_after_ms() -> u32 {
+/// minutos de los ajustes; `None`: siempre); en desarrollo, `MUSICRG_SEARCH_SLEEP_SECS` lo acorta.
+fn sleep_after_ms() -> Option<u32> {
     #[cfg(debug_assertions)]
     if let Some(s) = std::env::var("MUSICRG_SEARCH_SLEEP_SECS").ok().and_then(|s| s.parse::<u32>().ok()) {
-        return s * 1000;
+        return Some(s * 1000);
     }
-    crate::settings::search_awake_minutes() * 60_000
+    Some(crate::settings::search_awake_minutes()).filter(|m| *m != crate::settings::SEARCH_ALWAYS).map(|m| m * 60_000)
 }
 
 /// Hilo de consultas: siempre atiende la última que se escribió y tira las
@@ -765,16 +766,9 @@ impl Ui {
         let _ = KillTimer(Some(self.hwnd), T_FREE);
         let _ = KillTimer(Some(self.hwnd), T_SLEEP);
         self.hidden_at = None;
-        self.engine.wake();
+        self.warm_up();
         self.session = self.session.wrapping_add(1);
         self.navigated = false;
-        // El modelo de embeddings se carga ya, sin esperar.
-        if let Some(a) = &self.ai {
-            a.hub.window_opened();
-        }
-        if let Some(v) = &self.voice {
-            v.window_opened();
-        }
         // Puede haber cambiado el disco desde la última vez.
         if !self.text.is_empty() {
             self.requery();
@@ -785,9 +779,35 @@ impl Ui {
     /// Pone la cuenta para dormir, descontando lo que ya lleva escondido. No
     /// hace nada si está abierto o ya duerme.
     unsafe fn arm_sleep(&self) {
+        let Some(after) = sleep_after_ms() else {
+            let _ = KillTimer(Some(self.hwnd), T_SLEEP);
+            return;
+        };
         if let Some(t) = self.hidden_at {
             let gone = u32::try_from(t.elapsed().as_millis()).unwrap_or(u32::MAX);
-            SetTimer(Some(self.hwnd), T_SLEEP, sleep_after_ms().saturating_sub(gone).max(10), None);
+            SetTimer(Some(self.hwnd), T_SLEEP, after.saturating_sub(gone).max(10), None);
+        }
+    }
+
+    /// Al arrancar y al cambiar los minutos. Con "Always" carga ya el índice y
+    /// la IA, sin esperar a que se abra; si no, rehace la cuenta.
+    unsafe fn keep_ready(&mut self) {
+        if sleep_after_ms().is_none() && !self.visible() {
+            // Cuenta como escondido: al quitar "Always", se dormirá.
+            self.hidden_at.get_or_insert_with(Instant::now);
+            self.warm_up();
+        }
+        self.arm_sleep();
+    }
+
+    /// Despierta el índice y carga los modelos en segundo plano.
+    fn warm_up(&self) {
+        self.engine.wake();
+        if let Some(a) = &self.ai {
+            a.hub.window_opened();
+        }
+        if let Some(v) = &self.voice {
+            v.window_opened();
         }
     }
 
@@ -1726,7 +1746,7 @@ impl Ui {
             WM_RESULTS => self.on_results(),
             WM_AI => self.on_ai(),
             WM_VOICE => self.on_voice(),
-            WM_AWAKE => self.arm_sleep(),
+            WM_AWAKE => self.keep_ready(),
             thumbs::WM_THUMBS => self.on_thumbs(),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();

@@ -304,8 +304,11 @@ fn nearest(options: &[u32], m: u32) -> usize {
     (0..options.len()).min_by_key(|&i| options[i].abs_diff(m)).unwrap_or(0)
 }
 
+/// "Always" en `SEARCH_MINUTES`: listo desde que arranca RG y nunca se descarga.
+pub const SEARCH_ALWAYS: u32 = u32::MAX;
+
 /// Minutos que se ofrecen para dejar listo el buscador tras cerrarlo.
-pub const SEARCH_MINUTES: [u32; 6] = [1, 5, 10, 15, 30, 60];
+pub const SEARCH_MINUTES: [u32; 6] = [SEARCH_ALWAYS, 5, 10, 15, 30, 60];
 
 /// Los que sigue listo si no se eligen otros.
 const SEARCH_AWAKE_DEFAULT: u32 = 5;
@@ -315,7 +318,8 @@ pub fn nearest_search_minutes(m: u32) -> usize {
     nearest(&SEARCH_MINUTES, m)
 }
 
-/// Minutos elegidos (`search_awake_minutes`, de 1 a 240). `None`: sin elegir;
+/// Minutos elegidos (`search_awake_minutes`, de 1 a 240, o "always":
+/// `SEARCH_ALWAYS`). `None`: sin elegir;
 /// los modelos siguen entonces el `idle_unload_secs` de `ai.json`.
 pub fn search_awake_chosen() -> Option<u32> {
     Some(SEARCH_AWAKE.load(Ordering::Relaxed)).filter(|m| *m > 0)
@@ -326,16 +330,19 @@ pub fn search_awake_minutes() -> u32 {
     search_awake_chosen().unwrap_or(SEARCH_AWAKE_DEFAULT)
 }
 
-/// Cambia esos minutos (de 1 a 240) y los guarda.
+/// Cambia esos minutos (de 1 a 240, o `SEARCH_ALWAYS`) y los guarda.
 pub fn set_search_awake_minutes(dir: Option<&std::path::Path>, minutes: u32) {
-    let m = minutes.clamp(1, 240);
+    let m = if minutes == SEARCH_ALWAYS { minutes } else { minutes.clamp(1, 240) };
     SEARCH_AWAKE.store(m, Ordering::Relaxed);
     if let Some(dir) = dir {
-        update(dir, |v| v["search_awake_minutes"] = json!(m));
+        update(dir, |v| v["search_awake_minutes"] = if m == SEARCH_ALWAYS { json!("always") } else { json!(m) });
     }
 }
 
 fn search_minutes_from_json(v: &Value) -> Option<u32> {
+    if v["search_awake_minutes"] == "always" {
+        return Some(SEARCH_ALWAYS);
+    }
     v["search_awake_minutes"].as_u64().map(|m| m.clamp(1, 240) as u32)
 }
 
@@ -655,7 +662,9 @@ mod tests {
         assert_eq!(read(json!({ "search_awake_minutes": 0 })), Some(1));
         assert_eq!(read(json!({ "search_awake_minutes": 45 })), Some(45));
         assert_eq!(read(json!({ "search_awake_minutes": 9999 })), Some(240));
-        assert_eq!(super::nearest_search_minutes(1), 0);
+        assert_eq!(read(json!({ "search_awake_minutes": "always" })), Some(super::SEARCH_ALWAYS));
+        assert_eq!(super::nearest_search_minutes(super::SEARCH_ALWAYS), 0);
+        assert_eq!(super::nearest_search_minutes(1), 1);
         assert_eq!(super::nearest_search_minutes(240), 5);
     }
 
