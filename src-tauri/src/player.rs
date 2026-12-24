@@ -135,6 +135,12 @@ fn forget(app: &AppHandle) {
 /// La dirección que abre el reproductor según los ajustes; `None` si el
 /// reproductor está apagado (Off): entonces no se crea ningún WebView2.
 pub fn url(app: &AppHandle) -> Option<String> {
+    // Solo en desarrollo: MUSICRG_PLAYER_URL abre esa web sin tocar los
+    // ajustes guardados (para probar el puente de medios con una página propia).
+    #[cfg(debug_assertions)]
+    if let Ok(u) = std::env::var("MUSICRG_PLAYER_URL") {
+        return Some(u);
+    }
     let prefs = crate::tray::current(app);
     let default = || Player::AppleMusic.url().unwrap_or_default().to_string();
     match (prefs.player, prefs.player.url()) {
@@ -155,6 +161,21 @@ pub fn off(app: &AppHandle) -> bool {
 /// solo ella puede llamar a los comandos de la app, ver `capabilities`).
 pub fn is_apple(url: &str) -> bool {
     tauri::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("music.apple.com"))
+}
+
+/// Qué se inyecta en la web del reproductor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scripts {
+    /// `media-bridge.js`: `window.__rg` (play/pausa, siguiente, seek) sin
+    /// acceso a la app. Va en todas las webs.
+    pub bridge: bool,
+    /// `shell.js` y el tema: solo Apple Music (va después del puente y lo
+    /// usa de respaldo).
+    pub shell: bool,
+}
+
+pub fn scripts(url: &str) -> Scripts {
+    Scripts { bridge: true, shell: is_apple(url) }
 }
 
 /// Cambió el servicio: si el reproductor existe, se rehace con la web nueva
@@ -187,7 +208,38 @@ pub fn reload(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_apple;
+    use super::{is_apple, scripts, Scripts};
+
+    const BRIDGE: &str = include_str!("../inject/media-bridge.js");
+    const SHELL: &str = include_str!("../inject/shell.js");
+
+    #[test]
+    fn every_player_gets_the_bridge_and_only_apple_the_shell() {
+        let apple = Scripts { bridge: true, shell: true };
+        let other = Scripts { bridge: true, shell: false };
+        assert_eq!(scripts("https://music.apple.com/es/browse"), apple);
+        assert_eq!(scripts("https://music.youtube.com/"), other);
+        assert_eq!(scripts("https://open.spotify.com/"), other);
+        assert_eq!(scripts("https://example.com/radio"), other);
+        assert_eq!(scripts("https://music.apple.com.evil.com/"), other);
+    }
+
+    #[test]
+    fn the_bridge_never_talks_to_the_app() {
+        // Va en webs de terceros: nada de la IPC de Tauri.
+        assert!(!BRIDGE.contains("__TAURI"));
+        assert!(!BRIDGE.contains("invoke"));
+        for api in ["cmd(", "seek(", "hasBridge", "setActionHandler"] {
+            assert!(BRIDGE.contains(api), "falta {api} en media-bridge.js");
+        }
+    }
+
+    #[test]
+    fn the_shell_mounts_on_top_of_the_bridge() {
+        // El puente ya dejó `window.__rg`: `shell.js` no puede retirarse al verlo.
+        assert!(!SHELL.contains("|| window.__rg) return"));
+        assert!(SHELL.contains("__rgShell"));
+    }
 
     #[test]
     fn only_apple_music_gets_the_shell() {

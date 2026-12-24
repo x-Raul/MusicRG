@@ -54,6 +54,132 @@ impl TaskbarStyle {
     }
 }
 
+/// Posición en `WidgetStyle::ALL` del estilo elegido.
+static ACTIVE_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Aspecto del widget de la barra de tareas (y de la barra del reproductor).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WidgetStyle {
+    /// El de siempre: barras del audio en el color de acento.
+    Classic,
+    /// One UI 9: colores de la carátula y cinco olas en el progreso.
+    #[default]
+    Dynamic,
+    /// "Pro": las olas rellenas de One UI 9, con crestas blancas (`swell`).
+    V2,
+}
+
+impl WidgetStyle {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Dynamic, Self::V2];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Dynamic => "dynamic",
+            Self::V2 => "v2",
+        }
+    }
+
+    /// El siguiente (Ctrl + rueda sobre el widget); `back`, el anterior.
+    pub fn cycle(self, back: bool) -> Self {
+        let n = Self::ALL.len();
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+
+    /// El elegido ahora (lo dicen los ajustes; lo lee el mezclador, que
+    /// dibuja su línea de tiempo con el mismo efecto que el widget).
+    pub fn active() -> Self {
+        Self::ALL.get(usize::from(ACTIVE_STYLE.load(Ordering::Relaxed))).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn activate(self) {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        ACTIVE_STYLE.store(i as u8, Ordering::Relaxed);
+    }
+
+    /// Usa los colores de la carátula (todos menos el clásico).
+    pub fn colorful(self) -> bool {
+        self != Self::Classic
+    }
+}
+
+/// Acento ya resuelto (0xRRGGBB), el que pinta toda la app.
+static ACTIVE_ACCENT: AtomicU32 = AtomicU32::new(Accent::DEFAULT_RGB);
+/// Posición en `Accent::ALL` del elegido.
+static ACCENT_PICK: AtomicU32 = AtomicU32::new(0);
+
+/// El color de acento de la app (0xRRGGBB), para pintar sobre fondo oscuro.
+pub fn accent() -> u32 {
+    ACTIVE_ACCENT.load(Ordering::Relaxed)
+}
+
+/// Color de acento de toda la app: mezclador, widget, ajustes, buscador y
+/// página del reproductor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accent {
+    #[default]
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Pink,
+    /// El que tenga puesto Windows.
+    Windows,
+}
+
+impl Accent {
+    pub const ALL: [Self; 8] =
+        [Self::Red, Self::Orange, Self::Yellow, Self::Green, Self::Blue, Self::Purple, Self::Pink, Self::Windows];
+    const DEFAULT_RGB: u32 = 0x00ff_4d6d;
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+            Self::Windows => "windows",
+        }
+    }
+
+    /// Su color (0xRRGGBB); el de Windows se lee del registro.
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Red => Self::DEFAULT_RGB,
+            Self::Orange => 0x00ff_8a3d,
+            Self::Yellow => 0x00f5_c542,
+            Self::Green => 0x003d_dc84,
+            Self::Blue => 0x004c_c2ff,
+            Self::Purple => 0x00a6_78ff,
+            Self::Pink => 0x00ff_6ac1,
+            Self::Windows => crate::overlay::windows_accent(false),
+        }
+    }
+
+    /// El elegido ahora.
+    pub fn active() -> Self {
+        Self::ALL.get(ACCENT_PICK.load(Ordering::Relaxed) as usize).copied().unwrap_or_default()
+    }
+
+    /// Lo pone como acento de la app (y relee el de Windows si es ese).
+    pub fn activate(self) {
+        let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);
+        ACCENT_PICK.store(i as u32, Ordering::Relaxed);
+        ACTIVE_ACCENT.store(self.rgb(), Ordering::Relaxed);
+    }
+}
+
+/// Un color 0xRRGGBB como lo escribe CSS.
+pub fn css_hex(c: u32) -> String {
+    format!("#{:06x}", c & 0x00ff_ffff)
+}
+
 /// Qué web abre el reproductor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Player {
@@ -104,6 +230,11 @@ pub struct Settings {
     pub others: bool,
     /// Barras del widget apoyadas abajo en vez de centradas.
     pub flat: bool,
+    /// Estilo del widget y de la barra del reproductor. Antes era una casilla
+    /// (`dynamic_style`), que se sigue leyendo y escribiendo.
+    pub style: WidgetStyle,
+    /// Color de acento de toda la app.
+    pub accent: Accent,
     /// Impide que el PC se suspenda y que se apague la pantalla.
     pub keep_awake: bool,
     /// Apaga la pantalla tras unos minutos sin tocar ratón ni teclado.
@@ -116,6 +247,13 @@ pub struct Settings {
     /// Con el reproductor cerrado y nada sonando un rato, se descarga entero.
     pub free_idle: bool,
     pub player: Player,
+    /// Espacio en el Explorador abre Quick Look.
+    pub quicklook_explorer: bool,
+    /// IA local en el buscador (además de `enabled` en `ai.json`).
+    pub ai: bool,
+    /// Discos que el buscador se salta: bit 0 = `A:`, bit 2 = `C:`... Los
+    /// discos nuevos entran solos.
+    pub search_skip: u32,
 }
 
 impl Default for Settings {
@@ -125,6 +263,8 @@ impl Default for Settings {
             caps: true,
             others: true,
             flat: false,
+            style: WidgetStyle::Dynamic,
+            accent: Accent::Red,
             keep_awake: false,
             screen_care: false,
             on_top: false,
@@ -132,12 +272,25 @@ impl Default for Settings {
             timer: TimerMode::Off,
             free_idle: true,
             player: Player::AppleMusic,
+            quicklook_explorer: true,
+            ai: true,
+            search_skip: 0,
         }
     }
 }
 
+/// Barras apoyadas en una base (`Settings::flat`), para quien las dibuja.
+static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ¿Van las barras de sonido apoyadas en su base en vez de centradas?
+pub fn flat_bars() -> bool {
+    FLAT.load(Ordering::Relaxed)
+}
+
 static OFFSET: OnceLock<Option<f32>> = OnceLock::new();
 static SCREEN_OFF: AtomicU32 = AtomicU32::new(SCREEN_OFF_DEFAULT);
+/// Minutos del buscador; 0 = sin elegir.
+static SEARCH_AWAKE: AtomicU32 = AtomicU32::new(0);
 
 /// Minutos que se ofrecen para "Screen care" (en la ventana y en la bandeja).
 pub const SCREEN_MINUTES: [u32; 5] = [5, 10, 15, 30, 60];
@@ -145,7 +298,46 @@ pub const SCREEN_MINUTES: [u32; 5] = [5, 10, 15, 30, 60];
 /// Posición en `SCREEN_MINUTES` del valor más cercano a `m` (puede venir
 /// otro a mano en el JSON).
 pub fn nearest_screen_minutes(m: u32) -> usize {
-    (0..SCREEN_MINUTES.len()).min_by_key(|&i| SCREEN_MINUTES[i].abs_diff(m)).unwrap_or(1)
+    nearest(&SCREEN_MINUTES, m)
+}
+
+fn nearest(options: &[u32], m: u32) -> usize {
+    (0..options.len()).min_by_key(|&i| options[i].abs_diff(m)).unwrap_or(0)
+}
+
+/// Minutos que se ofrecen para dejar listo el buscador tras cerrarlo.
+pub const SEARCH_MINUTES: [u32; 6] = [1, 5, 10, 15, 30, 60];
+
+/// Los que sigue listo si no se eligen otros.
+const SEARCH_AWAKE_DEFAULT: u32 = 5;
+
+/// Posición en `SEARCH_MINUTES` del valor más cercano a `m`.
+pub fn nearest_search_minutes(m: u32) -> usize {
+    nearest(&SEARCH_MINUTES, m)
+}
+
+/// Minutos elegidos (`search_awake_minutes`, de 1 a 240). `None`: sin elegir;
+/// los modelos siguen entonces el `idle_unload_secs` de `ai.json`.
+pub fn search_awake_chosen() -> Option<u32> {
+    Some(SEARCH_AWAKE.load(Ordering::Relaxed)).filter(|m| *m > 0)
+}
+
+/// Minutos que el índice y la IA siguen en memoria con el buscador cerrado.
+pub fn search_awake_minutes() -> u32 {
+    search_awake_chosen().unwrap_or(SEARCH_AWAKE_DEFAULT)
+}
+
+/// Cambia esos minutos (de 1 a 240) y los guarda.
+pub fn set_search_awake_minutes(dir: Option<&std::path::Path>, minutes: u32) {
+    let m = minutes.clamp(1, 240);
+    SEARCH_AWAKE.store(m, Ordering::Relaxed);
+    if let Some(dir) = dir {
+        update(dir, |v| v["search_awake_minutes"] = json!(m));
+    }
+}
+
+fn search_minutes_from_json(v: &Value) -> Option<u32> {
+    v["search_awake_minutes"].as_u64().map(|m| m.clamp(1, 240) as u32)
 }
 
 /// Minutos sin actividad antes de apagar la pantalla, si no se cambian.
@@ -186,7 +378,12 @@ pub fn load(dir: &std::path::Path) -> Settings {
     let v = read(dir);
     let _ = OFFSET.set(v["widget_offset"].as_f64().map(|f| f as f32));
     SCREEN_OFF.store(minutes_from_json(&v), Ordering::Relaxed);
-    from_json(&v)
+    SEARCH_AWAKE.store(search_minutes_from_json(&v).unwrap_or(0), Ordering::Relaxed);
+    let s = from_json(&v);
+    FLAT.store(s.flat, Ordering::Relaxed);
+    s.style.activate();
+    s.accent.activate();
+    s
 }
 
 /// Lo que falte o no tenga el tipo esperado se queda con el valor por defecto.
@@ -205,12 +402,26 @@ fn from_json(v: &Value) -> Settings {
         .as_str()
         .and_then(|s| TaskbarStyle::ALL.into_iter().find(|t| t.key() == s))
         .unwrap_or(d.taskbar);
+    // Sin `widget_style` (versiones de antes), lo dice la casilla vieja.
+    let style = match v["widget_style"].as_str().and_then(|s| WidgetStyle::ALL.into_iter().find(|w| w.key() == s)) {
+        Some(w) => w,
+        // "Pro v1" ya no existe: quien lo tenía pasa al otro Pro.
+        None if v["widget_style"] == "v1" => WidgetStyle::V2,
+        None => match v["dynamic_style"].as_bool() {
+            Some(false) => WidgetStyle::Classic,
+            Some(true) => WidgetStyle::Dynamic,
+            None => d.style,
+        },
+    };
     let player = v["player"].as_str().and_then(|s| Player::ALL.into_iter().find(|p| p.key() == s)).unwrap_or(d.player);
+    let accent = v["accent"].as_str().and_then(|s| Accent::ALL.into_iter().find(|a| a.key() == s)).unwrap_or(d.accent);
     Settings {
         widget: flag("widget", d.widget),
         caps: flag("caps_lock_toast", d.caps),
         others: flag("other_apps", d.others),
         flat: flag("flat_bars", d.flat),
+        style,
+        accent,
         keep_awake: flag("keep_awake", d.keep_awake),
         screen_care: flag("screen_care", d.screen_care),
         on_top: flag("always_on_top", d.on_top),
@@ -218,15 +429,34 @@ fn from_json(v: &Value) -> Settings {
         timer,
         free_idle: flag("free_memory_when_idle", d.free_idle),
         player,
+        quicklook_explorer: flag("quicklook_explorer", d.quicklook_explorer),
+        ai: flag("ai_search", d.ai),
+        search_skip: v["search_skip_drives"].as_str().map_or(d.search_skip, drive_mask),
     }
 }
 
+/// "DE" → bits de `D:` y `E:` (lo que no sea una letra se ignora).
+fn drive_mask(s: &str) -> u32 {
+    s.chars().filter(char::is_ascii_alphabetic).fold(0, |m, c| m | 1 << (c.to_ascii_uppercase() as u8 - b'A'))
+}
+
+/// Bits → "DE": legible a mano en el JSON.
+fn drive_letters(mask: u32) -> String {
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| char::from(b'A' + i)).collect()
+}
+
 pub fn save(dir: &std::path::Path, s: Settings) {
+    FLAT.store(s.flat, Ordering::Relaxed);
+    s.style.activate();
     update(dir, |v| {
         v["widget"] = json!(s.widget);
         v["caps_lock_toast"] = json!(s.caps);
         v["other_apps"] = json!(s.others);
         v["flat_bars"] = json!(s.flat);
+        v["widget_style"] = json!(s.style.key());
+        v["accent"] = json!(s.accent.key());
+        // Para versiones anteriores, que solo conocen la casilla.
+        v["dynamic_style"] = json!(s.style.colorful());
         v["keep_awake"] = json!(s.keep_awake);
         v["screen_care"] = json!(s.screen_care);
         v["always_on_top"] = json!(s.on_top);
@@ -234,6 +464,9 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["timer_mode"] = json!(s.timer.key());
         v["free_memory_when_idle"] = json!(s.free_idle);
         v["player"] = json!(s.player.key());
+        v["quicklook_explorer"] = json!(s.quicklook_explorer);
+        v["ai_search"] = json!(s.ai);
+        v["search_skip_drives"] = json!(drive_letters(s.search_skip));
         if let Some(o) = v.as_object_mut() {
             o.remove("timer_resolution");
         }
@@ -291,8 +524,18 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        clean_url, from_json, minutes_from_json, Player, Settings, TaskbarStyle, TimerMode, SCREEN_OFF_DEFAULT,
+        clean_url, css_hex, from_json, minutes_from_json, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle,
+        SCREEN_OFF_DEFAULT,
     };
+
+    #[test]
+    fn skipped_drives_read_back_as_letters() {
+        assert_eq!(super::drive_letters(super::drive_mask("de")), "DE");
+        let s = from_json(&json!({ "search_skip_drives": "D", "ai_search": false }));
+        assert_eq!(s.search_skip, 1 << 3);
+        assert!(!s.ai);
+        assert_eq!(from_json(&json!({})).search_skip, 0);
+    }
 
     #[test]
     fn missing_keys_use_defaults() {
@@ -304,7 +547,7 @@ mod tests {
     fn reads_every_option() {
         let v = json!({
             "widget": false, "caps_lock_toast": false, "other_apps": false,
-            "flat_bars": true, "keep_awake": true, "screen_care": true,
+            "flat_bars": true, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
             "free_memory_when_idle": false, "player": "off",
         });
@@ -312,9 +555,41 @@ mod tests {
         assert!(
             !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top && !s.free_idle
         );
+        assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
         assert_eq!(s.timer, TimerMode::Always);
         assert_eq!(s.player, Player::Off);
+    }
+
+    #[test]
+    fn widget_style_reads_new_key_then_old_checkbox() {
+        assert_eq!(from_json(&json!({ "widget_style": "v1", "dynamic_style": false })).style, WidgetStyle::V2);
+        assert_eq!(from_json(&json!({ "widget_style": "v2" })).style, WidgetStyle::V2);
+        assert_eq!(from_json(&json!({ "widget_style": "classic" })).style, WidgetStyle::Classic);
+        assert_eq!(from_json(&json!({ "dynamic_style": true })).style, WidgetStyle::Dynamic);
+        assert_eq!(from_json(&json!({ "dynamic_style": false })).style, WidgetStyle::Classic);
+        assert_eq!(from_json(&json!({ "widget_style": "nope" })).style, WidgetStyle::Dynamic);
+    }
+
+    #[test]
+    fn accent_defaults_to_red_and_reads_every_color() {
+        assert_eq!(from_json(&json!({})).accent, Accent::Red);
+        assert_eq!(from_json(&json!({ "accent": "nope" })).accent, Accent::Red);
+        for a in Accent::ALL {
+            assert_eq!(from_json(&json!({ "accent": a.key() })).accent, a);
+        }
+        assert_eq!(css_hex(Accent::Red.rgb()), "#ff4d6d");
+        // El rojo por defecto es el que trae el tema de la página.
+        assert!(include_str!("../inject/theme.css").contains("--rg-accent: #ff4d6d;"));
+    }
+
+    #[test]
+    fn widget_style_cycles_both_ways() {
+        for w in WidgetStyle::ALL {
+            assert_eq!(w.cycle(false).cycle(true), w);
+        }
+        assert_eq!(WidgetStyle::V2.cycle(false), WidgetStyle::Classic);
+        assert_eq!(WidgetStyle::Classic.cycle(true), WidgetStyle::V2);
     }
 
     #[test]
@@ -324,6 +599,18 @@ mod tests {
         assert_eq!(minutes_from_json(&json!({ "screen_off_minutes": 0 })), 1);
         assert_eq!(minutes_from_json(&json!({ "screen_off_minutes": 9999 })), 240);
         assert_eq!(minutes_from_json(&json!({ "screen_off_minutes": "x" })), SCREEN_OFF_DEFAULT);
+    }
+
+    #[test]
+    fn search_minutes_are_optional_and_clamped() {
+        let read = |v| super::search_minutes_from_json(&v);
+        assert_eq!(read(json!({})), None);
+        assert_eq!(read(json!({ "search_awake_minutes": "x" })), None);
+        assert_eq!(read(json!({ "search_awake_minutes": 0 })), Some(1));
+        assert_eq!(read(json!({ "search_awake_minutes": 45 })), Some(45));
+        assert_eq!(read(json!({ "search_awake_minutes": 9999 })), Some(240));
+        assert_eq!(super::nearest_search_minutes(1), 0);
+        assert_eq!(super::nearest_search_minutes(240), 5);
     }
 
     #[test]

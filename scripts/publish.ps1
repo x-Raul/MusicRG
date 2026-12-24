@@ -61,7 +61,7 @@ Copy-Item $exe.FullName, $sigFile $out -Force
 $url = "https://github.com/x-Raul/MusicRG/releases/download/v$ver/$($exe.Name)"
 [ordered]@{
     version   = $ver
-    notes     = "MusicRG v$ver"
+    notes     = "RG Tools v$ver"
     pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     platforms = @{ "windows-x86_64" = @{ signature = (Get-Content $sigFile -Raw).Trim(); url = $url } }
 } | ConvertTo-Json -Depth 5 | ForEach-Object {

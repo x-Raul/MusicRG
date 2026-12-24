@@ -79,7 +79,7 @@ async fn check(app: &AppHandle, manual: bool) {
             let label = format!("Install update v{}", update.version);
             set(&state.item, &label, true);
             if let Some(tray) = app.tray_by_id("main") {
-                let _ = tray.set_tooltip(Some(format!("MusicRG – update v{} available", update.version)));
+                let _ = tray.set_tooltip(Some(format!("RG Tools – update v{} available", update.version)));
             }
             *lock(&state.pending) = Some(update);
         }

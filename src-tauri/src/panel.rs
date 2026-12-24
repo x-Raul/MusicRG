@@ -4,8 +4,11 @@
 //! su ventana y su bucle de mensajes, y al cerrarla se destruye todo y el
 //! hilo termina. Cerrada no ocupa memoria ni CPU; abierta, 1-3 MB.
 //!
+//! Los ajustes van repartidos en pestañas (`Tab`): se ve una a la vez y la
+//! ventana mide lo que ocupa esa, así que nunca hay una columna larga.
+//!
 //! Solo pinta cuando algo cambia. Los interruptores y la aguja del dial se
-//! mueven con un seguimiento exponencial a 60 Hz solo mientras se mueven;
+//! mueven al refresco de la pantalla, y solo mientras se mueven;
 //! quietos, el único temporizador es el que lee la resolución cada segundo.
 //!
 //! El dial es un instrumento de verdad: escala logarítmica en octavas de
@@ -26,7 +29,8 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
@@ -34,13 +38,13 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::settings::{self, Player, Settings, TaskbarStyle, TimerMode, SCREEN_MINUTES};
+use crate::settings::{self, accent, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle, SCREEN_MINUTES, SEARCH_MINUTES};
 use crate::timer::{self, Global, Res};
 
 /// Lo que se puede cambiar desde la ventana.
@@ -54,8 +58,12 @@ pub enum Key {
     Autostart,
     /// Descargar el reproductor cuando no se usa.
     FreeIdle,
+    /// Espacio en el Explorador abre Quick Look.
+    QuickLook,
     /// Modo global del timer (registro, con UAC). Lo gestiona la ventana.
     Global,
+    /// IA local en el buscador.
+    Ai,
 }
 
 /// Lo que el usuario cambió.
@@ -69,6 +77,14 @@ pub enum Change {
     /// "Screen care": encendido y minutos sin actividad.
     ScreenCare(bool, u32),
     Taskbar(TaskbarStyle),
+    /// Estilo del widget y de la barra del reproductor.
+    Style(WidgetStyle),
+    /// Color de acento de toda la app.
+    Accent(Accent),
+    /// Discos que el buscador se salta (bit 0 = `A:`).
+    SearchSkip(u32),
+    /// Minutos que el buscador sigue listo tras cerrarlo.
+    SearchAwake(u32),
 }
 
 /// Valores que la ventana enseña (los da quien la abre).
@@ -79,6 +95,8 @@ pub struct Values {
     pub custom_url: String,
     /// Minutos de "Screen care".
     pub screen_minutes: u32,
+    /// Minutos que el buscador sigue listo tras cerrarlo.
+    pub search_minutes: u32,
 }
 
 /// Cómo habla la ventana con el resto de la app. Se llaman en el hilo de la
@@ -86,6 +104,8 @@ pub struct Values {
 pub struct Hooks {
     pub read: Box<dyn Fn() -> Values + Send>,
     pub write: Box<dyn Fn(Change) + Send>,
+    /// Abre el reproductor con el servicio elegido.
+    pub open_music: Box<dyn Fn() + Send>,
 }
 
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
@@ -147,7 +167,8 @@ const LO: u32 = 0x007e_7e8a;
 const FAINT: u32 = 0x003a_3a44;
 const MID: u32 = 0x00b4_b4bf;
 const HI: u32 = 0x00f2_f2f5;
-const ACCENT: u32 = 0x00ff_4d6d;
+/// Avisos de error: rojos siempre, sea cual sea el acento.
+const ERROR: u32 = 0x00ff_4d6d;
 
 fn rgb(hex: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -248,6 +269,29 @@ const IC_SCREEN: &[Sh] = &[
     L(5.0, 14.5, 11.0, 14.5),
     P(&[(9.5, 4.5), (7.5, 5.0), (6.5, 7.0), (7.5, 9.0), (9.5, 9.5)]),
 ];
+/// Destello de cuatro puntas: la IA.
+const IC_AI: &[Sh] = &[
+    P(&[(8.0, 1.5), (9.5, 6.5), (14.5, 8.0), (9.5, 9.5), (8.0, 14.5), (6.5, 9.5), (1.5, 8.0), (6.5, 6.5), (8.0, 1.5)]),
+    L(13.0, 1.5, 13.0, 4.5),
+    L(11.5, 3.0, 14.5, 3.0),
+];
+/// Disco duro: caja, ranura y testigo.
+const IC_DRIVE: &[Sh] = &[R(1.5, 4.5, 14.5, 11.5), L(3.5, 8.0, 8.5, 8.0), F(11.0, 7.0, 2.0, 2.0)];
+/// Flecha que sale de una caja: abrir en su ventana.
+const IC_OPEN: &[Sh] = &[
+    P(&[(7.0, 3.5), (2.5, 3.5), (2.5, 13.5), (12.5, 13.5), (12.5, 9.0)]),
+    P(&[(9.5, 2.5), (13.5, 2.5), (13.5, 6.5)]),
+    L(7.5, 8.5, 13.5, 2.5),
+];
+const IC_SEARCH: &[Sh] = &[C(6.5, 6.5, 4.5), L(10.0, 10.0, 14.0, 14.0)];
+/// Tuerca hexagonal: el sistema.
+const IC_NUT: &[Sh] =
+    &[P(&[(4.5, 2.0), (11.5, 2.0), (15.0, 8.0), (11.5, 14.0), (4.5, 14.0), (1.0, 8.0), (4.5, 2.0)]), C(8.0, 8.0, 2.75)];
+/// Gota de pintura: el color de acento.
+const IC_ACCENT: &[Sh] = &[
+    P(&[(8.0, 1.5), (4.0, 7.0), (3.5, 10.0), (5.0, 13.0), (8.0, 14.5), (11.0, 13.0), (12.5, 10.0), (12.0, 7.0), (8.0, 1.5)]),
+    F(7.0, 9.0, 2.0, 2.0),
+];
 const IC_MUSIC: &[Sh] = &[
     L(5.5, 2.5, 13.5, 2.5),
     L(5.5, 2.5, 5.5, 11.5),
@@ -267,35 +311,34 @@ const IC_MUSIC: &[Sh] = &[
 const W: f32 = 460.0;
 const PAD: f32 = 20.0;
 const INSET: f32 = 16.0;
-/// Margen de arriba: sin título (ya lo dice la barra de la ventana). La tinta
-/// del rótulo de una sección empieza 11 px por debajo de su fila: así la de
-/// "PERFORMANCE" queda a `PAD` de la barra, como de los lados.
-const HEADER: f32 = PAD - 11.0;
-/// Las mayúsculas del rótulo de sección empiezan ~1 px a la derecha de donde
-/// se dibuja el texto: así su tinta cae en el borde de la placa.
-const SECTION_X: f32 = PAD - 1.0;
-const SECTION: f32 = 28.0;
+/// El selector de pestañas: el raíl por el que corre el carro y, debajo, su
+/// regla graduada.
+const HEADER: f32 = 12.0;
+const RAIL_H: f32 = 34.0;
+const TABS_H: f32 = RAIL_H + 11.0;
+/// Ancho de cada estación, en el orden de `TABS`: lo que pide su rótulo.
+const TAB_W: [f32; 5] = [114.0, 71.0, 78.0, 79.0, 78.0];
+/// Lado del icono de cada estación y su hueco hasta el rótulo.
+const TAB_ICON: f32 = 13.0;
+const TAB_GAP: f32 = 5.0;
+/// Del selector a la placa de la página.
+const PAGE_GAP: f32 = 12.0;
+/// Lo que tarda en entrar una página (s) y desde cuánto se desliza.
+const PAGE_S: f32 = 0.18;
+const PAGE_DX: f32 = 22.0;
+/// Muelle del carro: rigidez (rad/s) y amortiguación. Por debajo de 1 se pasa
+/// un pelo y vuelve, como una pieza que cae en su muesca.
+const SPRING_W: f32 = 26.0;
+const SPRING_Z: f32 = 0.7;
 const ROW: f32 = 48.0;
 /// Radio del dial y margen de su placa a cada lado (placa = 2 * (r + m)).
-/// El radio cuadra la columna con el panel de System: la regla de "Advanced
-/// settings" cae justo a la altura del pie de ese panel.
 const DIAL_R: f32 = 55.0;
 const DIAL_M: f32 = 8.0;
 /// El dial va en una placa cuadrada con `INSET` a la izquierda, arriba y abajo.
 const GAUGE: f32 = 2.0 * (DIAL_R + DIAL_M + INSET);
-const GAP: f32 = 10.0;
-/// "Advanced settings": una regla fina con el rótulo en medio, sin placa,
-/// pegada a la placa de encima, como el pie de la ventana es reflejo de su
-/// cabecera. El rótulo mancha de `mid - 5` a `mid + 6`: con la regla a
-/// `EXPANDER / 2` de la placa, su tinta queda a 9 px de ella (lo mismo que la
-/// de "PERFORMANCE" de la suya) y, con `BOTTOM`, a `PAD` del pie.
-const EXPANDER: f32 = 28.0;
-/// "Where settings are saved": un enlace pequeño, sin placa, colocado igual.
-const LINK: f32 = 28.0;
-/// La ruta de los ajustes: su tinta llega hasta la fila `t + 17`.
-const NOTE: f32 = PAD + 18.0 - BOTTOM;
-/// Bajo el último rótulo (tinta hasta `mid + 6`) quedan `PAD` filas libres.
-const BOTTOM: f32 = PAD + 7.0 - EXPANDER / 2.0;
+/// Pie: la ruta de los ajustes y la versión. Su tinta va de `t + 14` a
+/// `t + 24`: quedan `PAD` filas libres hasta el borde.
+const FOOTER: f32 = 24.0 + PAD;
 const ICON: f32 = 20.0;
 /// Los iconos llenos (de 1,5 a 14,5 en su rejilla de 16) empiezan a pintar
 /// ~1 px dentro de su caja: así su trazo cae en la línea de `INSET`, como el
@@ -315,50 +358,58 @@ const SEG_H: f32 = 26.0;
 /// Fila con el campo de la dirección propia.
 const FIELD: f32 = 56.0;
 const FIELD_H: f32 = 28.0;
-/// La barra lateral de "System" va centrada en el margen derecho de la
-/// columna principal: a la derecha queda el mismo margen que a la izquierda.
-const RAIL_X: f32 = W - PAD / 2.0;
-/// El panel de System empieza donde acaba la placa principal: entre las dos
-/// placas queda un margen (`PAD`), con la barra justo en medio. Sus filas
-/// miden lo mismo que las de la columna principal, y su placa acaba donde la
-/// barra: a `PAD` del pie de la ventana, que no crece al abrirlo.
-const SIDE_X: f32 = W - PAD;
-
-/// Partes que se pliegan: empiezan cerradas cada vez que se abre la ventana.
-/// `Advanced` (hacia abajo) y `System` (hacia el lado) no se abren a la vez:
-/// así la ventana nunca crece en las dos direcciones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fold {
-    /// Player y Widget, bajo "Advanced settings".
-    Advanced,
-    /// Dónde se guardan los ajustes.
-    Saved,
-    /// System, en un panel a la derecha que abre la barra lateral.
+/// Las pestañas, en el orden en que se pintan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    /// La principal: con la que se abre la ventana.
+    #[default]
+    Performance,
+    Music,
+    Widget,
+    Search,
     System,
 }
 
-/// En qué columna va un elemento.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Col {
-    Main,
-    /// La barra vertical que abre el panel de System.
-    Rail,
-    /// El panel de System.
-    Side,
+const TABS: [Tab; 5] = [Tab::Performance, Tab::Music, Tab::Widget, Tab::Search, Tab::System];
+
+impl Tab {
+    /// Rótulo, grabado en mayúsculas en el selector.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "PERFORMANCE",
+            Self::Music => "MUSIC",
+            Self::Widget => "WIDGET",
+            Self::Search => "SEARCH",
+            Self::System => "SYSTEM",
+        }
+    }
+
+    fn icon(self) -> &'static [Sh] {
+        match self {
+            Self::Performance => IC_TIMER,
+            Self::Music => IC_MUSIC,
+            Self::Widget => IC_WIDGET,
+            Self::Search => IC_SEARCH,
+            Self::System => IC_NUT,
+        }
+    }
 }
 
 enum Item {
-    Section(&'static str),
+    /// La fila de pestañas.
+    Tabs,
+    /// Empieza la página de una pestaña: lo que sigue va en su placa.
+    Page(Tab),
     Toggle(Key, &'static str, &'static [Sh]),
     Gauge,
-    /// Cabecera que pliega o despliega lo que viene después.
-    Expander(Fold, &'static str),
-    /// Texto que solo se ve con `Saved` abierto.
-    Note,
     /// Selector de varias opciones.
     Choice(Pick, &'static str, &'static [Sh]),
     /// Campo de texto para la dirección propia (solo con "Custom").
     UrlField,
+    /// Discos del buscador: un segmento por disco fijo, varios a la vez.
+    Drives(&'static str, &'static [Sh]),
+    /// Dónde se guardan los ajustes y la versión.
+    Footer,
 }
 
 /// Posición de "Custom" en el selector de servicio.
@@ -368,14 +419,20 @@ const CUSTOM: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pick {
     Timer,
+    /// Minutos que el buscador sigue listo tras cerrarlo.
+    Awake,
     Player,
     /// "Screen care": apagado o minutos.
     Screen,
     /// Fondo de la barra de tareas de Windows.
     Taskbar,
+    /// Estilo del widget (clásico, dinámico, Pro).
+    Style,
+    /// Color de acento: muestras de color en vez de rótulos.
+    Accent,
 }
 
-const PICKS: [Pick; 4] = [Pick::Timer, Pick::Player, Pick::Screen, Pick::Taskbar];
+const PICKS: [Pick; 7] = [Pick::Timer, Pick::Awake, Pick::Player, Pick::Screen, Pick::Taskbar, Pick::Style, Pick::Accent];
 
 impl Pick {
     fn labels(self) -> &'static [&'static str] {
@@ -384,179 +441,128 @@ impl Pick {
             Self::Player => &["Apple", "Spotify", "YT Music", "Custom", "Off"],
             Self::Screen => &["Off", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::Taskbar => &["Windows", "Clear", "Blur"],
+            Self::Style => &["Classic", "Dynamic", "Pro"],
+            // Los de `SEARCH_MINUTES`.
+            Self::Awake => &["1 min", "5 min", "10 min", "15 min", "30 min", "60 min"],
+            // En el orden de `Accent::ALL`.
+            Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows"],
         }
     }
 }
 
-/// Lo principal arriba (rendimiento); el resto, plegado.
 const ITEMS: &[Item] = &[
-    Item::Section("PERFORMANCE"),
+    Item::Tabs,
+    Item::Page(Tab::Performance),
     Item::Gauge,
     Item::Choice(Pick::Timer, "Timer resolution 0.5 ms", IC_TIMER),
     Item::Toggle(Key::Global, "Apply to games", IC_GAMES),
-    Item::Expander(Fold::Advanced, "Advanced settings"),
-    Item::Section("PLAYER"),
+    Item::Page(Tab::Music),
     Item::Choice(Pick::Player, "Music service", IC_MUSIC),
     Item::UrlField,
     Item::Toggle(Key::FreeIdle, "Free memory when idle", IC_MEMORY),
-    Item::Section("WIDGET"),
+    Item::Page(Tab::Widget),
     Item::Toggle(Key::Widget, "Taskbar widget", IC_WIDGET),
+    Item::Choice(Pick::Style, "Widget style", IC_MUSIC),
+    Item::Choice(Pick::Accent, "Accent color", IC_ACCENT),
     Item::Toggle(Key::Others, "Show other apps", IC_OTHERS),
     Item::Toggle(Key::Flat, "Flat audio bars", IC_FLAT),
-    Item::Expander(Fold::Saved, "Where settings are saved"),
-    Item::Note,
-    // Barra lateral y, tras ella, el panel de System.
-    Item::Expander(Fold::System, "System"),
-    Item::Section("SYSTEM"),
+    Item::Page(Tab::Search),
+    Item::Toggle(Key::QuickLook, "Quick Look with Space in Explorer", IC_OTHERS),
+    Item::Toggle(Key::Ai, "Local AI search", IC_AI),
+    Item::Choice(Pick::Awake, "Keep search ready", IC_TIMER),
+    Item::Drives("Drives to search", IC_DRIVE),
+    Item::Page(Tab::System),
+    Item::Toggle(Key::Autostart, "Start with Windows", IC_START),
     Item::Toggle(Key::Caps, "Caps Lock toast", IC_CAPS),
     Item::Choice(Pick::Taskbar, "Taskbar background", IC_CLEAR_TASKBAR),
     Item::Toggle(Key::KeepAwake, "Keep PC awake", IC_AWAKE),
     Item::Choice(Pick::Screen, "Screen care", IC_SCREEN),
-    Item::Toggle(Key::Autostart, "Start with Windows", IC_START),
+    Item::Footer,
 ];
 
 /// Cuántos interruptores hay (para las animaciones).
-const TOGGLES: usize = 8;
+const TOGGLES: usize = 10;
 
-/// Qué está desplegado. Cada campo es un plegable independiente.
-#[allow(clippy::struct_excessive_bools)]
+/// Qué se está viendo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Open {
-    advanced: bool,
-    saved: bool,
-    system: bool,
+struct View {
+    tab: Tab,
     /// El servicio elegido es "Custom" (se ve el campo de la dirección).
     custom: bool,
 }
 
-impl Open {
-    fn get(self, f: Fold) -> bool {
-        match f {
-            Fold::Advanced => self.advanced,
-            Fold::Saved => self.saved,
-            Fold::System => self.system,
-        }
+/// Pestaña a la que pertenece el elemento `idx`; `None` si se ve en todas.
+fn tab_of(idx: usize) -> Option<Tab> {
+    if matches!(ITEMS[idx], Item::Tabs | Item::Footer) {
+        return None;
     }
+    ITEMS[..=idx].iter().rev().find_map(|it| if let Item::Page(t) = it { Some(*t) } else { None })
 }
 
-/// Plegable al que pertenece el elemento `idx` (el último antes de él).
-fn fold_of(idx: usize) -> Option<Fold> {
-    ITEMS[..idx].iter().rev().find_map(|it| if let Item::Expander(f, _) = it { Some(*f) } else { None })
-}
-
-fn column(idx: usize) -> Col {
-    match (&ITEMS[idx], fold_of(idx)) {
-        (Item::Expander(Fold::System, _), _) => Col::Rail,
-        (_, Some(Fold::System)) => Col::Side,
-        _ => Col::Main,
+/// ¿Se ve el elemento `idx`?
+fn visible(idx: usize, view: View) -> bool {
+    if matches!(ITEMS[idx], Item::UrlField) && !view.custom {
+        return false;
     }
-}
-
-/// Dónde empieza la columna del elemento `idx` (DIP).
-fn col_x(idx: usize) -> f32 {
-    match column(idx) {
-        Col::Main => 0.0,
-        Col::Rail => W - PAD,
-        Col::Side => SIDE_X,
-    }
-}
-
-/// Ancho del contenido: la columna principal (con la barra en su margen) y,
-/// abierto, el panel.
-fn content_w(open: Open) -> f32 {
-    if open.system {
-        SIDE_X + W
-    } else {
-        W
-    }
-}
-
-/// ¿Se ve el elemento `idx`? "Advanced settings" y la barra de System,
-/// siempre; lo demás, si su plegable está abierto ("Where settings are
-/// saved" va dentro de "Advanced settings").
-fn visible(idx: usize, open: Open) -> bool {
-    match ITEMS[idx] {
-        Item::Expander(Fold::Advanced | Fold::System, _) => return true,
-        Item::Expander(Fold::Saved, _) => return open.advanced,
-        Item::UrlField if !open.custom => return false,
-        _ => {}
-    }
-    match fold_of(idx) {
-        None => true,
-        Some(Fold::Advanced) => open.advanced,
-        Some(Fold::Saved) => open.advanced && open.saved,
-        Some(Fold::System) => open.system,
-    }
+    tab_of(idx).is_none_or(|t| t == view.tab)
 }
 
 /// Posición vertical de cada elemento: (arriba, abajo); los ocultos miden 0.
-/// La columna principal y el panel lateral se apilan cada uno por su lado.
-/// La barra lateral mide siempre lo mismo: el alto de Performance, abra lo
-/// que se abra. Devuelve también el alto total.
-fn layout(open: Open) -> (Vec<(f32, f32)>, f32) {
-    let (mut main_y, mut side_y) = (HEADER, HEADER);
+/// Devuelve también el alto total.
+fn layout(view: View) -> (Vec<(f32, f32)>, f32) {
+    let mut y = HEADER;
     let mut out = Vec::with_capacity(ITEMS.len());
     for (i, it) in ITEMS.iter().enumerate() {
-        let y = match column(i) {
-            Col::Main => &mut main_y,
-            Col::Side => &mut side_y,
-            Col::Rail => {
-                out.push((HEADER, HEADER));
-                continue;
-            }
-        };
-        if !visible(i, open) {
-            out.push((*y, *y));
-            continue;
-        }
         let h = match it {
-            Item::Section(_) | Item::Expander(..) => {
-                // Los plegables van pegados a la placa de encima.
-                if *y > HEADER && !matches!(it, Item::Expander(..)) {
-                    *y += GAP;
-                }
-                match it {
-                    Item::Expander(Fold::Saved, _) => LINK,
-                    Item::Expander(..) => EXPANDER,
-                    _ => SECTION,
-                }
-            }
+            _ if !visible(i, view) => 0.0,
+            Item::Tabs => TABS_H,
+            Item::Page(_) => PAGE_GAP,
             Item::Toggle(..) => ROW,
             Item::Gauge => GAUGE,
-            Item::Note => NOTE,
-            Item::Choice(..) => CHOICE,
+            Item::Choice(..) | Item::Drives(..) => CHOICE,
             Item::UrlField => FIELD,
+            Item::Footer => FOOTER,
         };
-        out.push((*y, *y + h));
-        *y += h;
+        out.push((y, y + h));
+        y += h;
     }
-    let total = main_y.max(if open.system { side_y } else { 0.0 }) + BOTTOM;
-    // De línea a línea: de la regla de "PERFORMANCE" (arriba) a la de
-    // "Advanced settings" (abajo), que siempre se ven.
-    let rail = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::System, _)));
-    let adv = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Advanced, _)));
-    if let (Some(rail), Some(adv)) = (rail, adv) {
-        let top = section_rule_y(out[0].1);
-        let bottom = f32::midpoint(out[adv].0, out[adv].1).round() + 0.5;
-        out[rail] = (top, bottom);
-    }
-    (out, total)
+    (out, y)
 }
 
-/// Altura de la regla que sale del rótulo de una sección cuyo `b` es el
-/// pie de su fila (la misma que pinta `paint_section`).
-fn section_rule_y(b: f32) -> f32 {
-    (b - 21.0 + 8.0).round() + 0.5
+/// Un paso de `dt` segundos del muelle del carro: (posición, velocidad).
+fn spring(x: f32, v: f32, goal: f32, dt: f32) -> (f32, f32) {
+    let v = v + (SPRING_W * SPRING_W * (goal - x) - 2.0 * SPRING_Z * SPRING_W * v) * dt;
+    (x + v * dt, v)
 }
 
-/// ¿Se puede pulsar (interruptor, selector o plegable)?
+/// Bordes (izq, der) de la estación `i`.
+fn tab_span(i: usize) -> (f32, f32) {
+    let l = PAD + TAB_W[..i].iter().sum::<f32>();
+    (l, l + TAB_W[i])
+}
+
+/// Bordes del carro en la posición `pos` (en estaciones): entre dos, a medio
+/// camino también de ancho; pasado un extremo, sigue recto.
+fn sled_span(pos: f32) -> (f32, f32) {
+    let i = (pos.max(0.0) as usize).min(TABS.len() - 2);
+    let ((l0, r0), (l1, r1)) = (tab_span(i), tab_span(i + 1));
+    let k = pos - i as f32;
+    (l0 + (l1 - l0) * k, r0 + (r1 - r0) * k)
+}
+
+/// Pestaña bajo `x`.
+fn tab_at(x: f32) -> Option<Tab> {
+    (0..TABS.len()).find(|&i| (tab_span(i).0..tab_span(i).1).contains(&x)).map(|i| TABS[i])
+}
+
+/// ¿Se puede pulsar (pestañas, interruptor o selector)?
 fn interactive(idx: usize) -> bool {
-    matches!(ITEMS[idx], Item::Toggle(..) | Item::Expander(..) | Item::Choice(..))
+    matches!(ITEMS[idx], Item::Tabs | Item::Toggle(..) | Item::Choice(..) | Item::Drives(..))
 }
 
-/// ¿Va dentro de una placa (fila de una sección)?
+/// ¿Va dentro de la placa de su página?
 fn in_plate(it: &Item) -> bool {
-    matches!(it, Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField)
+    matches!(it, Item::Toggle(..) | Item::Gauge | Item::Choice(..) | Item::UrlField | Item::Drives(..))
 }
 
 /// Caja del selector de una fila que empieza en `t`: (izq, arriba, der, abajo).
@@ -585,8 +591,8 @@ fn slot(idx: usize) -> Option<usize> {
 
 fn subtitle(key: Key, ui: &Ui) -> String {
     match key {
-        Key::Widget => "Now playing above the taskbar".into(),
-        Key::Others => "Browser, Spotify\u{2026} when MusicRG is idle".into(),
+        Key::Widget => "What's playing, or a volume button when it's quiet".into(),
+        Key::Others => "Browser, Spotify\u{2026} when RG is idle".into(),
         Key::Flat => "Bars rest on a baseline".into(),
         Key::Caps => "Shows when Caps Lock turns on or off".into(),
         // Screen care sigue apagando la pantalla aunque esto esté activo.
@@ -594,6 +600,8 @@ fn subtitle(key: Key, ui: &Ui) -> String {
         Key::KeepAwake => "No sleep, the screen stays on".into(),
         Key::Autostart => "Only the widget and tray at sign-in".into(),
         Key::FreeIdle => "Unload the player after 30 min closed and silent".into(),
+        Key::QuickLook => "Space previews the selected file, like on a Mac".into(),
+        Key::Ai => "Search by meaning with your local model (ai.json)".into(),
         Key::Global => {
             if ui.global_busy {
                 "Waiting for administrator approval\u{2026}".into()
@@ -601,7 +609,7 @@ fn subtitle(key: Key, ui: &Ui) -> String {
                 "Not changed: administrator approval needed".into()
             } else {
                 match ui.global {
-                    Global::Off => "Off: only MusicRG gets it (admin)".into(),
+                    Global::Off => "Off: only RG gets it (admin)".into(),
                     Global::On => "On: every app and game shares it".into(),
                     Global::OnAfterRestart => "On after you restart Windows".into(),
                     Global::OffAfterRestart => "Off after you restart Windows".into(),
@@ -616,7 +624,6 @@ fn subtitle(key: Key, ui: &Ui) -> String {
 struct Fmts {
     title: IDWriteTextFormat,
     sub: IDWriteTextFormat,
-    section: IDWriteTextFormat,
     /// Rótulos grabados en mayúsculas del instrumento (9 px).
     cap: IDWriteTextFormat,
     unit: IDWriteTextFormat,
@@ -639,7 +646,7 @@ struct Ui {
     fmts: Fmts,
     dpi: u32,
     rows: Vec<(f32, f32)>,
-    open: Open,
+    view: View,
     vals: Values,
     global: Global,
     global_busy: bool,
@@ -651,18 +658,24 @@ struct Ui {
     anim: [f32; TOGGLES],
     /// Ángulo actual de la aguja (radianes).
     needle: f32,
-    /// Por plegable (`Fold as usize`): 0 = plegado, 1 = abierto (gira la flecha).
-    fold_anim: [f32; FOLDS.len()],
-    /// Por plegable: 0 = en reposo, 1 = ratón o foco encima (la línea se
-    /// enciende y corre).
-    glow: [f32; FOLDS.len()],
+    /// Posición del carro de las pestañas, en pestañas, y su velocidad.
+    tab_pos: f32,
+    tab_vel: f32,
+    /// Solo queda el carro por llegar: basta con repintar su franja.
+    rail_only: bool,
+    /// Entrada de la página: 0 = acaba de cambiar, 1 = en su sitio.
+    page: f32,
+    /// De qué lado entra la página: 1 = derecha, -1 = izquierda.
+    page_dir: f32,
+    /// Alto de la ventana (px) mientras va hacia el de la página nueva.
+    win_h: Option<f32>,
     /// Por interruptor: 0 = en reposo, 1 = ratón encima.
     sw_hover: [f32; TOGGLES],
     /// Por selector (`Pick as usize`): posición del carro, en segmentos.
     seg_pos: [f32; PICKS.len()],
     /// Por selector: 0 = en "Off", 1 = encendido (testigo del carro).
     seg_lit: [f32; PICKS.len()],
-    /// Índices de `ITEMS` (interruptores y plegables).
+    /// Índices de `ITEMS`.
     hover: Option<usize>,
     pressed: Option<usize>,
     focus: usize,
@@ -671,19 +684,25 @@ struct Ui {
     still: bool,
     animating: bool,
     /// Cuándo se dio el último paso de animación: los pasos miden el tiempo
-    /// real (el temporizador de 16 ms llega a menudo cada 31 ms).
+    /// real, sea cual sea el refresco de la pantalla.
     last_step: std::time::Instant,
     tracking: bool,
     /// Desplazamiento vertical del contenido (DIP).
     scroll: f32,
     /// Última x del ratón (DIP), para el segmento bajo el cursor.
     mouse_x: f32,
+    /// ¿Está el ratón sobre el icono o el título de "Music service"?
+    on_music: bool,
     /// Campo de texto nativo (EDIT) para la dirección propia.
     edit: HWND,
     edit_font: HFONT,
     edit_brush: HBRUSH,
     /// La dirección escrita no vale (no es `https://`).
     url_error: bool,
+    /// Discos fijos (letras), para elegir en cuáles busca el buscador.
+    drives: Vec<char>,
+    /// Disco con el foco de teclado en esa fila (flechas y espacio).
+    drive_cur: usize,
 }
 
 /// # Safety
@@ -699,7 +718,29 @@ unsafe fn thread_main(hooks: Hooks) {
             let _ = SetForegroundWindow(hwnd);
             SetTimer(Some(hwnd), T_POLL, 1000, None);
             let mut msg = MSG::default();
-            while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+            loop {
+                // Animando, un fotograma por refresco de la pantalla: el
+                // temporizador de Windows solo llega cada ~31 ms y se ve a
+                // saltos. Quieta, el hilo duerme hasta el siguiente mensaje.
+                if with_ui(|ui| ui.animating).unwrap_or(false) {
+                    // Un WM_PAINT pendiente se pinta con el fotograma: por su
+                    // cuenta sería pintar todo dos veces en el mismo refresco.
+                    if !PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool()
+                        || (msg.message == WM_PAINT && msg.hwnd == hwnd)
+                    {
+                        with_ui(|ui| ui.tick());
+                        let _ = UpdateWindow(hwnd);
+                        if DwmFlush().is_err() {
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
+                        continue;
+                    }
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                } else if !GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
                 // Enter en el campo de la dirección: se aplica (el EDIT de una
                 // línea no avisa de Enter por sí solo).
                 if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
@@ -757,7 +798,7 @@ unsafe fn create_window() -> Option<HWND> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class,
-        w!("MusicRG Settings"),
+        w!("RG Tools"),
         STYLE,
         pt.x,
         pt.y,
@@ -842,7 +883,7 @@ impl Ui {
         .ok()?;
         let _ = SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(2000)), None);
         let edit_brush = CreateSolidBrush(COLORREF(colorref(FACE)));
-        let (rows, _) = layout(Open::default());
+        let view = View { custom: vals.prefs.player == Player::Custom, ..View::default() };
         let mut ui = Self {
             hwnd,
             hooks,
@@ -853,8 +894,8 @@ impl Ui {
             round,
             fmts,
             dpi: GetDpiForWindow(hwnd).max(96),
-            rows,
-            open: Open { custom: vals.prefs.player == Player::Custom, ..Open::default() },
+            rows: layout(view).0,
+            view,
             vals,
             global: timer::global(),
             global_busy: false,
@@ -863,8 +904,12 @@ impl Ui {
             scramble: None,
             anim: [0.0; TOGGLES],
             needle: 0.0,
-            fold_anim: [0.0; FOLDS.len()],
-            glow: [0.0; FOLDS.len()],
+            tab_pos: 0.0,
+            tab_vel: 0.0,
+            rail_only: false,
+            page: 1.0,
+            page_dir: 1.0,
+            win_h: None,
             sw_hover: [0.0; TOGGLES],
             seg_pos: [0.0; PICKS.len()],
             seg_lit: [0.0; PICKS.len()],
@@ -877,11 +922,14 @@ impl Ui {
             last_step: std::time::Instant::now(),
             tracking: false,
             mouse_x: 0.0,
+            on_music: false,
             scroll: 0.0,
             edit,
             edit_font: HFONT::default(),
             edit_brush,
             url_error: false,
+            drives: crate::search::drive_letters(),
+            drive_cur: 0,
         };
         // Arranca ya en su sitio: sin animación al abrir.
         for (i, k) in toggle_keys().enumerate() {
@@ -889,7 +937,6 @@ impl Ui {
         }
         ui.needle = ui.needle_target();
         ui.snap();
-        ui.rows = layout(ui.open).0;
         ui.set_edit_font();
         Some(ui)
     }
@@ -907,14 +954,13 @@ impl Ui {
         let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    /// Tamaño exterior (con la barra de título) para lo que hay desplegado.
+    /// Tamaño exterior (con la barra de título) para la pestaña que se ve.
     /// Si no cabe en la pantalla, se queda en el alto de la pantalla y el
     /// contenido se desplaza con la rueda.
     unsafe fn outer_size(&self) -> (i32, i32) {
-        let (_, h) = layout(self.open);
+        let (_, h) = layout(self.view);
         let s = self.scale();
-        let w = content_w(self.open);
-        let mut r = RECT { left: 0, top: 0, right: (w * s).round() as i32, bottom: (h * s).round() as i32 };
+        let mut r = RECT { left: 0, top: 0, right: (W * s).round() as i32, bottom: (h * s).round() as i32 };
         let _ = AdjustWindowRectExForDpi(&raw mut r, STYLE, false, WINDOW_EX_STYLE::default(), self.dpi);
         let work = self.work_area();
         let max_h = work.bottom - work.top;
@@ -927,7 +973,7 @@ impl Ui {
         let mut cr = RECT::default();
         let _ = GetClientRect(self.hwnd, &raw mut cr);
         let visible_h = (cr.bottom - cr.top) as f32 / self.scale();
-        (layout(self.open).1 - visible_h).max(0.0)
+        (layout(self.view).1 - visible_h).max(0.0)
     }
 
     unsafe fn scroll_by(&mut self, dy: f32) {
@@ -949,44 +995,84 @@ impl Ui {
         }
     }
 
-    /// Pliega o despliega: la ventana crece o encoge hacia abajo (Advanced)
-    /// o hacia la derecha (System) y, si se saldría de la pantalla, se mueve
-    /// lo justo. Abrir uno de los dos cierra el otro.
-    unsafe fn fold(&mut self, f: Fold) {
-        match f {
-            Fold::Advanced => {
-                self.open.advanced = !self.open.advanced;
-                if self.open.advanced {
-                    self.open.system = false;
-                }
-            }
-            Fold::Saved => self.open.saved = !self.open.saved,
-            Fold::System => {
-                self.open.system = !self.open.system;
-                if self.open.system {
-                    self.open.advanced = false;
-                    self.open.saved = false;
-                }
-            }
+    /// Cambia de pestaña: el carro corre hasta ella, la página entra desde ese
+    /// lado y la ventana va al alto de la nueva.
+    unsafe fn set_tab(&mut self, tab: Tab) {
+        if tab == self.view.tab {
+            return;
         }
-        self.relayout();
+        self.page_dir = if tab as usize > self.view.tab as usize { 1.0 } else { -1.0 };
+        self.view.tab = tab;
+        self.scroll = 0.0;
+        // El foco no se queda en una fila que ya no se ve.
+        if !visible(self.focus, self.view) {
+            self.focus = 0;
+        }
+        if self.still {
+            self.relayout();
+        } else {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &raw mut r);
+            self.rows = layout(self.view).0;
+            self.page = 0.0;
+            self.win_h = Some((r.bottom - r.top) as f32);
+            self.place_edit();
+        }
         self.animate();
     }
 
+    /// Un paso de `dt` segundos de la página y del alto de la ventana.
+    /// Devuelve `true` si ya están en su sitio.
+    unsafe fn step_page(&mut self, dt: f32) -> bool {
+        if self.page >= 1.0 && self.win_h.is_none() {
+            return true;
+        }
+        self.page = (self.page + dt / PAGE_S).min(1.0);
+        if let Some(h) = self.win_h {
+            let target = self.outer_size().1 as f32;
+            let h = h + (target - h) * (1.0 - (-dt / 0.045).exp());
+            if (target - h).abs() < 1.0 {
+                self.win_h = None;
+                self.relayout();
+            } else {
+                self.win_h = Some(h);
+                self.resize(self.outer_size().0, h.round() as i32);
+            }
+        }
+        if self.page >= 1.0 {
+            self.place_edit();
+        }
+        self.page >= 1.0 && self.win_h.is_none()
+    }
+
+    /// La pestaña siguiente (o la anterior), en círculo.
+    unsafe fn cycle_tab(&mut self, back: bool) {
+        let n = TABS.len();
+        let step = if back { n - 1 } else { 1 };
+        self.set_tab(TABS[(self.view.tab as usize + step) % n]);
+    }
+
     /// Recalcula las filas y ajusta el tamaño de la ventana (crece hacia
-    /// abajo y a la derecha; si se saldría de la pantalla, se mueve lo justo).
+    /// abajo; si se saldría de la pantalla, se mueve lo justo).
     unsafe fn relayout(&mut self) {
-        self.rows = layout(self.open).0;
+        self.rows = layout(self.view).0;
         let (w, h) = self.outer_size();
+        self.win_h = None;
+        self.resize(w, h);
+        self.scroll = self.scroll.min(self.max_scroll());
+        self.place_edit();
+        self.invalidate();
+    }
+
+    /// Tamaño exterior nuevo sin mover la ventana, salvo que se saliera de la
+    /// pantalla: entonces, lo justo.
+    unsafe fn resize(&self, w: i32, h: i32) {
         let mut r = RECT::default();
         let _ = GetWindowRect(self.hwnd, &raw mut r);
         let work = self.work_area();
         let top = r.top.min(work.bottom - h).max(work.top);
         let left = r.left.min(work.right - w).max(work.left);
         let _ = SetWindowPos(self.hwnd, None, left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        self.scroll = self.scroll.min(self.max_scroll());
-        self.place_edit();
-        self.invalidate();
     }
 
     fn value(&self, k: Key) -> bool {
@@ -999,6 +1085,8 @@ impl Ui {
             Key::KeepAwake => p.keep_awake,
             Key::Autostart => self.vals.autostart,
             Key::FreeIdle => p.free_idle,
+            Key::QuickLook => p.quicklook_explorer,
+            Key::Ai => p.ai,
             Key::Global => self.global.wanted(),
         }
     }
@@ -1013,6 +1101,8 @@ impl Ui {
             Key::KeepAwake => p.keep_awake = on,
             Key::Autostart => self.vals.autostart = on,
             Key::FreeIdle => p.free_idle = on,
+            Key::QuickLook => p.quicklook_explorer = on,
+            Key::Ai => p.ai = on,
             Key::Global => {}
         }
     }
@@ -1047,7 +1137,28 @@ impl Ui {
     unsafe fn activate(&mut self, idx: usize, x: Option<f32>) {
         let k = match ITEMS[idx] {
             Item::Toggle(k, ..) => k,
-            Item::Expander(f, _) => return self.fold(f),
+            Item::Tabs => {
+                match x {
+                    Some(x) => {
+                        if let Some(t) = tab_at(x) {
+                            self.set_tab(t);
+                        }
+                    }
+                    None => self.cycle_tab(false),
+                }
+                return;
+            }
+            Item::Drives(..) => {
+                let n = self.drives.len();
+                let i = match x {
+                    Some(x) if n > 0 => match seg_at(x, n) {
+                        Some(i) => i,
+                        None => return,
+                    },
+                    _ => self.drive_cur,
+                };
+                return self.toggle_drive(i);
+            }
             Item::Choice(pick, ..) => {
                 let n = pick.labels().len();
                 let i = match x {
@@ -1071,17 +1182,45 @@ impl Ui {
         self.animate();
     }
 
+    /// Bit de un disco en `search_skip`.
+    fn drive_bit(&self, i: usize) -> Option<u32> {
+        let c = *self.drives.get(i)?;
+        c.is_ascii_uppercase().then(|| 1 << (c as u8 - b'A'))
+    }
+
+    /// ¿Busca el buscador en el disco `i`?
+    fn drive_on(&self, i: usize) -> bool {
+        self.drive_bit(i).is_some_and(|b| self.vals.prefs.search_skip & b == 0)
+    }
+
+    /// Quita o vuelve a poner el disco `i`. Siempre queda al menos uno.
+    unsafe fn toggle_drive(&mut self, i: usize) {
+        let Some(bit) = self.drive_bit(i) else { return };
+        self.drive_cur = i;
+        let on = (0..self.drives.len()).filter(|&j| self.drive_on(j)).count();
+        if self.drive_on(i) && on <= 1 {
+            return;
+        }
+        let mask = self.vals.prefs.search_skip ^ bit;
+        self.vals.prefs.search_skip = mask;
+        (self.hooks.write)(Change::SearchSkip(mask));
+        self.animate();
+    }
+
     /// Opción marcada en un selector.
     fn choice(&self, pick: Pick) -> usize {
         match pick {
             Pick::Timer => TimerMode::ALL.iter().position(|m| *m == self.vals.prefs.timer).unwrap_or(0),
             // "Custom" se marca en cuanto se elige, aunque falte la dirección.
-            Pick::Player if self.open.custom => CUSTOM,
+            Pick::Player if self.view.custom => CUSTOM,
             Pick::Player => Player::ALL.iter().position(|p| *p == self.vals.prefs.player).unwrap_or(0),
             Pick::Screen if !self.vals.prefs.screen_care => 0,
             // Minutos puestos a mano en el JSON: se marca el más cercano.
             Pick::Screen => settings::nearest_screen_minutes(self.vals.screen_minutes) + 1,
             Pick::Taskbar => TaskbarStyle::ALL.iter().position(|t| *t == self.vals.prefs.taskbar).unwrap_or(0),
+            Pick::Awake => settings::nearest_search_minutes(self.vals.search_minutes),
+            Pick::Style => WidgetStyle::ALL.iter().position(|w| *w == self.vals.prefs.style).unwrap_or(0),
+            Pick::Accent => Accent::ALL.iter().position(|a| *a == self.vals.prefs.accent).unwrap_or(0),
         }
     }
 
@@ -1103,7 +1242,7 @@ impl Ui {
             }
             Pick::Player => {
                 let p = Player::ALL[i];
-                self.open.custom = p == Player::Custom;
+                self.view.custom = p == Player::Custom;
                 self.url_error = false;
                 // "Custom" sin dirección aún: solo se enseña el campo; se
                 // aplica al escribirla.
@@ -1128,6 +1267,20 @@ impl Ui {
                 let style = TaskbarStyle::ALL[i];
                 self.vals.prefs.taskbar = style;
                 (self.hooks.write)(Change::Taskbar(style));
+            }
+            Pick::Style => {
+                let style = WidgetStyle::ALL[i];
+                self.vals.prefs.style = style;
+                (self.hooks.write)(Change::Style(style));
+            }
+            Pick::Awake => {
+                self.vals.search_minutes = SEARCH_MINUTES[i];
+                (self.hooks.write)(Change::SearchAwake(SEARCH_MINUTES[i]));
+            }
+            Pick::Accent => {
+                let accent = Accent::ALL[i];
+                self.vals.prefs.accent = accent;
+                (self.hooks.write)(Change::Accent(accent));
             }
         }
         self.animate();
@@ -1185,7 +1338,8 @@ impl Ui {
     /// Coloca (o esconde) el campo de texto nativo sobre su fila.
     unsafe fn place_edit(&self) {
         let Some(idx) = ITEMS.iter().position(|it| matches!(it, Item::UrlField)) else { return };
-        if !visible(idx, self.open) {
+        // Mientras la página entra, escondido: no puede deslizarse con ella.
+        if !visible(idx, self.view) || self.page < 1.0 {
             let _ = ShowWindow(self.edit, SW_HIDE);
             return;
         }
@@ -1232,15 +1386,44 @@ impl Ui {
         self.invalidate();
     }
 
+    /// Alto (px) de la franja del selector de pestañas.
+    fn rail_px(&self) -> i32 {
+        (self.rows[0].1 * self.scale()).ceil() as i32
+    }
+
+    /// Un fotograma de la animación, según el tiempo real que ha pasado.
+    unsafe fn tick(&mut self) {
+        if !self.animating {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_step).as_secs_f32().min(0.05);
+        self.last_step = now;
+        let page = self.step_page(dt);
+        let (rest, sled) = self.step(dt);
+        let still = rest && page;
+        if still && sled {
+            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            self.animating = false;
+        }
+        // El fotograma en que lo demás llega a su sitio aún se pinta entero.
+        if self.rail_only && still && self.scroll <= 0.0 {
+            let r = RECT { left: 0, top: 0, right: i32::from(i16::MAX), bottom: self.rail_px() };
+            let _ = InvalidateRect(Some(self.hwnd), Some(&raw const r), false);
+        } else {
+            self.invalidate();
+        }
+        self.rail_only = still;
+    }
+
     fn snap(&mut self) {
         for (i, k) in toggle_keys().enumerate() {
             self.anim[i] = f32::from(u8::from(self.value(k)));
         }
         self.needle = self.needle_target();
-        for f in FOLDS {
-            self.fold_anim[f as usize] = self.fold_target(f);
-            self.glow[f as usize] = self.glow_target(f);
-        }
+        self.tab_pos = self.view.tab as usize as f32;
+        self.tab_vel = 0.0;
+        self.page = 1.0;
         for (i, idx) in toggle_idxs().enumerate() {
             self.sw_hover[i] = self.lit(idx);
         }
@@ -1254,14 +1437,12 @@ impl Ui {
     fn choice_lit(&self, pick: Pick) -> f32 {
         let cur = self.choice(pick);
         let on = match pick {
-            Pick::Timer | Pick::Screen | Pick::Taskbar => cur != 0,
+            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Style => cur != 0,
             Pick::Player => cur != Player::ALL.len() - 1,
+            // No tiene "Off": siempre hay un acento.
+            Pick::Accent | Pick::Awake => true,
         };
         f32::from(u8::from(on))
-    }
-
-    fn fold_target(&self, f: Fold) -> f32 {
-        f32::from(u8::from(self.open.get(f)))
     }
 
     /// ¿Tiene el elemento `idx` el ratón o el foco de teclado encima?
@@ -1270,14 +1451,9 @@ impl Ui {
         f32::from(u8::from(on))
     }
 
-    /// La línea de un plegable se enciende con el ratón o el foco.
-    fn glow_target(&self, f: Fold) -> f32 {
-        self.lit(fold_idx(f))
-    }
-
-    /// Un paso de `dt` segundos hacia el destino. Devuelve `true` si ya
-    /// llegó todo.
-    fn step(&mut self, dt: f32) -> bool {
+    /// Un paso de `dt` segundos hacia el destino. Devuelve si ya llegó todo
+    /// menos el carro, y si llegó el carro.
+    fn step(&mut self, dt: f32) -> (bool, bool) {
         // Seguimiento exponencial: ~90 % del camino en 120 ms.
         let k = 1.0 - (-dt / 0.052).exp();
         let mut done = true;
@@ -1316,13 +1492,17 @@ impl Ui {
             self.needle += d * k * 0.7;
             done = false;
         }
-        // La flecha gira algo más despacio que los interruptores; la regla,
-        // más despacio aún, para que se vea correr hacia los bordes.
-        let mut goals: Vec<(f32, f32)> = Vec::new();
-        for f in FOLDS {
-            goals.push((self.fold_target(f), 0.8));
-            goals.push((self.glow_target(f), 0.45));
+        // El carro, con su muelle, a pasos cortos para que sea estable.
+        let goal = self.view.tab as usize as f32;
+        let n = (dt / 0.004).ceil().max(1.0);
+        for _ in 0..n as usize {
+            (self.tab_pos, self.tab_vel) = spring(self.tab_pos, self.tab_vel, goal, dt / n);
         }
+        let sled = (goal - self.tab_pos).abs() < 0.002 && self.tab_vel.abs() < 0.02;
+        if sled {
+            (self.tab_pos, self.tab_vel) = (goal, 0.0);
+        }
+        let mut goals: Vec<(f32, f32)> = Vec::new();
         for idx in toggle_idxs() {
             goals.push((self.lit(idx), 0.9));
         }
@@ -1330,11 +1510,10 @@ impl Ui {
             goals.push((self.choice(pick) as f32, 1.3));
             goals.push((self.choice_lit(pick), 0.6));
         }
-        // En el mismo orden que `goals`: por plegable, giro y brillo; luego
-        // los interruptores; por selector, posición y brillo.
-        let folds = self.fold_anim.iter_mut().zip(self.glow.iter_mut()).flat_map(|(f, g)| [f, g]);
+        // En el mismo orden que `goals`: los interruptores y, por selector,
+        // posición y brillo.
         let picks = self.seg_pos.iter_mut().zip(self.seg_lit.iter_mut()).flat_map(|(p, l)| [p, l]);
-        let vals = folds.chain(self.sw_hover.iter_mut()).chain(picks);
+        let vals = self.sw_hover.iter_mut().chain(picks);
         for (v, (t, rate)) in vals.zip(goals) {
             let d = t - *v;
             if d.abs() < 0.002 {
@@ -1344,30 +1523,17 @@ impl Ui {
                 done = false;
             }
         }
-        done
+        (done, sled)
     }
 
-    /// Elemento pulsable (índice de `ITEMS`) bajo un punto en DIP. La barra
-    /// lateral se puede pulsar en todo el margen que ocupa.
+    /// Elemento pulsable (índice de `ITEMS`) bajo un punto en DIP.
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let col = if x < W - PAD {
-            Col::Main
-        } else if x <= W {
-            Col::Rail
-        } else {
-            Col::Side
-        };
-        let lx = x - match col {
-            Col::Main => 0.0,
-            Col::Rail => W - PAD,
-            Col::Side => SIDE_X,
-        };
-        if col != Col::Rail && !(PAD..=W - PAD).contains(&lx) {
+        if !(PAD..=W - PAD).contains(&x) {
             return None;
         }
         (0..ITEMS.len()).find(|&i| {
             let (t, b) = self.rows[i];
-            column(i) == col && interactive(i) && visible(i, self.open) && (t..b).contains(&y)
+            interactive(i) && visible(i, self.view) && (t..b).contains(&y)
         })
     }
 
@@ -1377,11 +1543,21 @@ impl Ui {
         let mut i = self.focus;
         for _ in 0..n {
             i = if back { (i + n - 1) % n } else { (i + 1) % n };
-            if interactive(i) && visible(i, self.open) {
+            if interactive(i) && visible(i, self.view) {
                 return i;
             }
         }
         self.focus
+    }
+
+    /// ¿Cae `y` en el icono y el título de "Music service" (encima del
+    /// selector)? Pulsar ahí abre la música.
+    fn music_title(&self, idx: usize, y: f32) -> bool {
+        matches!(ITEMS[idx], Item::Choice(Pick::Player, ..)) && y < seg_box(self.rows[idx].0).1
+    }
+
+    fn has_player(&self) -> bool {
+        self.vals.prefs.player != Player::Off
     }
 
     fn dip(&self, lp: LPARAM) -> (f32, f32) {
@@ -1396,21 +1572,15 @@ impl Ui {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(self.hwnd, &raw mut ps);
-                self.paint(dc);
+                self.paint(dc, ps.rcPaint.bottom);
                 let _ = EndPaint(self.hwnd, &raw const ps);
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_TIMER => match wp.0 {
-                T_ANIM => {
-                    let now = std::time::Instant::now();
-                    let dt = now.duration_since(self.last_step).as_secs_f32().clamp(0.004, 0.05);
-                    self.last_step = now;
-                    if self.step(dt) {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                        self.animating = false;
-                    }
-                    self.invalidate();
-                }
+                // De respaldo: mientras se arrastra la ventana, Windows lleva
+                // su propio bucle de mensajes y el nuestro no corre.
+                // Si el nuestro va al día, sobra: repintaría todo otra vez.
+                T_ANIM if self.last_step.elapsed().as_millis() >= 25 => self.tick(),
                 T_POLL => {
                     let res = timer::query();
                     if res != self.res {
@@ -1452,14 +1622,18 @@ impl Ui {
             WM_MOUSEMOVE => {
                 let (x, y) = self.dip(lp);
                 let hover = self.hit(x, y);
-                // Los selectores miden la x desde el borde de su columna.
-                let x = x - hover.map_or(0.0, col_x);
-                let on_choice = hover.is_some_and(|i| matches!(ITEMS[i], Item::Choice(..)));
+                let on_choice =
+                    hover.is_some_and(|i| matches!(ITEMS[i], Item::Tabs | Item::Choice(..) | Item::Drives(..)));
                 if hover != self.hover || (on_choice && (x - self.mouse_x).abs() > 0.5) {
                     self.hover = hover;
                     self.animate();
                 }
                 self.mouse_x = x;
+                let on_music = hover.is_some_and(|i| self.music_title(i, y));
+                if on_music != self.on_music {
+                    self.on_music = on_music;
+                    self.invalidate();
+                }
                 if !self.tracking {
                     self.tracking = true;
                     let mut t = TRACKMOUSEEVENT {
@@ -1473,6 +1647,7 @@ impl Ui {
             }
             0x02A3 /* WM_MOUSELEAVE */ => {
                 self.tracking = false;
+                self.on_music = false;
                 if self.hover.take().is_some() {
                     self.animate();
                 }
@@ -1492,7 +1667,11 @@ impl Ui {
                 if let Some(i) = self.pressed.take() {
                     if self.hit(x, y) == Some(i) {
                         self.focus = i;
-                        self.activate(i, Some(x - col_x(i)));
+                        if !self.music_title(i, y) {
+                            self.activate(i, Some(x));
+                        } else if self.has_player() {
+                            (self.hooks.open_music)();
+                        }
                     }
                 }
                 self.invalidate();
@@ -1504,9 +1683,22 @@ impl Ui {
                     v if v == VK_ESCAPE.0 => {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
+                    // Ctrl+Tab y Ctrl+Mayús+Tab, desde cualquier fila.
+                    v if v == VK_TAB.0 && GetKeyState(i32::from(VK_CONTROL.0)) < 0 => self.cycle_tab(back),
+                    v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && matches!(ITEMS[self.focus], Item::Tabs) => {
+                        self.keyboard = true;
+                        self.cycle_tab(v == VK_LEFT.0);
+                    }
                     v if v == VK_SPACE.0 || v == VK_RETURN.0 => {
                         self.keyboard = true;
                         self.activate(self.focus, None);
+                    }
+                    v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && matches!(ITEMS[self.focus], Item::Drives(..)) => {
+                        self.keyboard = true;
+                        let n = self.drives.len().max(1);
+                        self.drive_cur =
+                            if v == VK_LEFT.0 { self.drive_cur.saturating_sub(1) } else { (self.drive_cur + 1).min(n - 1) };
+                        self.animate();
                     }
                     v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
                         if let Item::Choice(pick, ..) = ITEMS[self.focus] {
@@ -1550,6 +1742,7 @@ impl Ui {
                 self.still = reduced_motion();
             }
             WM_ACTIVATE => self.animate(),
+            WM_MOUSEWHEEL if self.win_h.is_some() => {}
             WM_MOUSEWHEEL => {
                 let delta = f32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
                 self.scroll_by(-delta / 120.0 * 56.0);
@@ -1570,14 +1763,6 @@ impl Drop for Ui {
             let _ = DeleteObject(self.edit_brush.into());
         }
     }
-}
-
-/// En el orden de `Fold as usize`.
-const FOLDS: [Fold; 3] = [Fold::Advanced, Fold::Saved, Fold::System];
-
-/// Índice del plegable `f` en `ITEMS`.
-fn fold_idx(f: Fold) -> usize {
-    ITEMS.iter().position(|it| matches!(it, Item::Expander(g, _) if *g == f)).unwrap_or(0)
 }
 
 /// Índices de `ITEMS` de los interruptores, en orden.
@@ -1695,7 +1880,6 @@ impl Fmts {
         Some(Self {
             title: f(14.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             sub: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
-            section: f(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
             cap: f(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?,
             unit: f(13.0, DWRITE_FONT_WEIGHT_NORMAL, l)?,
             small_r: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, r)?,
@@ -1822,10 +2006,15 @@ impl Ui {
     }
 
     unsafe fn icon(&self, shapes: &[Sh], x: f32, y: f32, c: u32) {
-        let k = ICON / 16.0;
+        self.icon_at(shapes, x, y, ICON, rgb(c));
+    }
+
+    /// Icono de lado `size`.
+    unsafe fn icon_at(&self, shapes: &[Sh], x: f32, y: f32, size: f32, c: D2D1_COLOR_F) {
+        let k = size / 16.0;
         let p = |a: f32, b: f32| pt(x + a * k, y + b * k);
         let sw = 1.15;
-        let b = self.color(rgb(c));
+        let b = self.color(c);
         for sh in shapes {
             match *sh {
                 L(x1, y1, x2, y2) => self.rt.DrawLine(p(x1, y1), p(x2, y2), b, sw, &self.square),
@@ -1850,9 +2039,15 @@ impl Ui {
         }
     }
 
-    unsafe fn paint(&mut self, dc: HDC) {
+    /// Pinta la ventana; si lo pendiente acaba (`dirty_b`) dentro de la
+    /// franja de las pestañas, solo esa franja.
+    unsafe fn paint(&mut self, dc: HDC, dirty_b: i32) {
         let mut cr = RECT::default();
         let _ = GetClientRect(self.hwnd, &raw mut cr);
+        let rail = self.scroll <= 0.0 && dirty_b <= self.rail_px();
+        if rail {
+            cr.bottom = cr.bottom.min(self.rail_px());
+        }
         if self.rt.BindDC(dc, &raw const cr).is_err() {
             return;
         }
@@ -1860,16 +2055,22 @@ impl Ui {
         self.rt.SetDpi(dpi, dpi);
         self.rt.BeginDraw();
         self.rt.Clear(Some(&rgb(BG)));
-        self.paint_items();
-        self.rt.SetTransform(&Matrix3x2::identity());
-        self.paint_scrollbar(&cr);
+        if rail {
+            let (t, b) = self.rows[0];
+            self.rt.SetTransform(&Matrix3x2::identity());
+            self.paint_tabs(0, t, b);
+        } else {
+            self.paint_items();
+            self.rt.SetTransform(&Matrix3x2::identity());
+            self.paint_scrollbar(&cr);
+        }
         let _ = self.rt.EndDraw(None, None);
     }
 
     /// Indicador fino a la derecha, solo si hay algo que desplazar.
     unsafe fn paint_scrollbar(&self, cr: &RECT) {
         let max = self.max_scroll();
-        if max <= 0.0 {
+        if max <= 0.0 || self.win_h.is_some() {
             return;
         }
         let view = (cr.bottom - cr.top) as f32 / self.scale();
@@ -1881,31 +2082,29 @@ impl Ui {
         self.rt.FillRoundedRectangle(&raw const bar, self.color(rgb(FAINT)));
     }
 
-    /// Cada elemento se pinta en su columna: el origen se mueve a ella.
-    unsafe fn at_column(&self, idx: usize) {
-        self.rt.SetTransform(&Matrix3x2::translation(col_x(idx), -self.scroll));
-    }
-
     unsafe fn paint_items(&self) {
-        // Primero las placas: cada sección, de su primera a su última fila.
+        // La página entra deslizándose desde el lado de su pestaña.
+        let e = 1.0 - (1.0 - self.page).powi(3);
+        let dx = self.page_dir * PAGE_DX * (1.0 - e);
+        self.rt.SetTransform(&Matrix3x2::translation(dx, -self.scroll));
+        // Primero la placa de la página, de su primera a su última fila.
         for (i, it) in ITEMS.iter().enumerate() {
-            if !matches!(it, Item::Section(_)) || !visible(i, self.open) {
+            if !matches!(it, Item::Page(_)) || !visible(i, self.view) {
                 continue;
             }
-            self.at_column(i);
             let rows = i + 1..ITEMS.len();
             let last = rows.take_while(|&j| in_plate(&ITEMS[j])).last().unwrap_or(i);
             let (t, b) = (self.rows[i + 1].0, self.rows[last].1);
             self.plate(t, b);
         }
         for (idx, it) in ITEMS.iter().enumerate() {
-            if !visible(idx, self.open) {
+            if !visible(idx, self.view) {
                 continue;
             }
             let (t, b) = self.rows[idx];
-            self.at_column(idx);
             match it {
-                Item::Section(name) => self.paint_section(name, t, b),
+                // Van encima de la página, después.
+                Item::Tabs | Item::Page(_) | Item::Footer => {}
                 Item::Toggle(key, title, icon) => {
                     // Divisoria con la fila de encima de la misma placa: va
                     // del texto al borde de la placa.
@@ -1916,18 +2115,37 @@ impl Ui {
                     self.divider(idx, t);
                     self.paint_choice(idx, *pick, title, icon, t, b);
                 }
+                Item::Drives(title, icon) => {
+                    self.divider(idx, t);
+                    self.paint_drives(idx, title, icon, t, b);
+                }
                 Item::UrlField => self.paint_field(t),
                 Item::Gauge => self.paint_gauge(t, b),
-                Item::Expander(f, title) => self.paint_expander(idx, *f, title, t, b),
-                Item::Note => self.paint_note(t),
             }
         }
+        self.rt.SetTransform(&Matrix3x2::translation(0.0, -self.scroll));
+        let (t, b) = self.rows[0];
+        let mut foot = self.rows[ITEMS.len() - 1].0;
+        let mut cr = RECT::default();
+        let _ = GetClientRect(self.hwnd, &raw mut cr);
+        let bottom = (cr.bottom - cr.top) as f32 / self.scale();
+        // Y se enciende: un velo del color del fondo que se va.
+        if e < 1.0 {
+            self.rt.FillRectangle(&rect(0.0, b, W, bottom), self.color(rgba(BG, 1.0 - e)));
+        }
+        // Con la ventana creciendo o encogiendo, el pie va pegado a su borde.
+        if self.win_h.is_some() {
+            foot = bottom - FOOTER;
+            self.rt.FillRectangle(&rect(0.0, foot, W, bottom), self.color(rgb(BG)));
+        }
+        self.paint_tabs(0, t, b);
+        self.paint_footer(foot);
     }
 
     /// Divisoria con la fila de encima de la misma placa: con `INSET` a cada
     /// lado, como el contenido.
     unsafe fn divider(&self, idx: usize, t: f32) {
-        if idx > 0 && in_plate(&ITEMS[idx - 1]) && !matches!(ITEMS[idx - 1], Item::UrlField) {
+        if idx > 0 && in_plate(&ITEMS[idx - 1]) && !(self.view.custom && matches!(ITEMS[idx - 1], Item::UrlField)) {
             self.line(pt(PAD + INSET, t + 0.5), pt(RIGHT_X, t + 0.5), 1.0, rgb(RULE));
         }
     }
@@ -1943,6 +2161,11 @@ impl Ui {
         let tw = RIGHT_X - TEXT_X;
         self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
         self.text(&self.choice_note(pick, cur), &self.fmts.sub, TEXT_X, t + 25.0, tw, LO);
+        if pick == Pick::Player && self.has_player() {
+            // Flecha: pulsar el título abre la música.
+            let c = if self.on_music { accent() } else { LO };
+            self.icon_at(IC_OPEN, RIGHT_X - 15.0, (t + ROW / 2.0 - 8.0).round(), 16.0, rgb(c));
+        }
         let labels = pick.labels();
         let n = labels.len();
         let (l, st, r, sb) = seg_box(t);
@@ -1964,19 +2187,103 @@ impl Ui {
         self.carriage(cl, ct, cr, sb - 2.0 + if pressed { 0.5 } else { 0.0 }, 0.0, 3.5);
         // Testigo: una raya de acento al pie del carro, encendida salvo en "Off".
         let ly = (sb - 5.0).round() + 0.5;
-        self.line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), 1.25, mix(BEZEL, ACCENT, lit));
-        let over = if hovered { seg_at(self.mouse_x, n) } else { None };
+        self.line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), 1.25, mix(BEZEL, accent(), lit));
+        let over = if hovered && !(pick == Pick::Player && self.on_music) { seg_at(self.mouse_x, n) } else { None };
         for (i, label) in labels.iter().enumerate() {
             let x = l + sw * i as f32;
             // Bajo el carro, la tinta alta; fuera, media (alta con el ratón).
             let under = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
             let base = if over == Some(i) { rgb(HI) } else { mix(LO, MID, 0.7) };
             let c = lerp(base, rgb(HI), under);
+            if pick == Pick::Accent {
+                self.swatch(Accent::ALL[i], x + sw / 2.0, st + 11.0, under.max(if over == Some(i) { 0.6 } else { 0.0 }));
+                continue;
+            }
             let wide: Vec<u16> = label.encode_utf16().collect();
             self.rt.DrawText(
                 &wide,
                 &self.fmts.seg,
                 &rect(x, st + 4.0, x + sw, sb),
+                self.color(c),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Muestra de un acento centrada en (`cx`, `cy`): un círculo de su color o,
+    /// el de Windows, sus cuatro cuadros. `k`: 0 = en reposo, 1 = elegido.
+    unsafe fn swatch(&self, a: Accent, cx: f32, cy: f32, k: f32) {
+        let c = rgba(a.rgb(), 0.75 + 0.25 * k);
+        let r = 4.5 + k;
+        if a == Accent::Windows {
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (cx + dx * (r / 2.0 + 0.4), cy + dy * (r / 2.0 + 0.4));
+                let h = r / 2.0;
+                self.rt.FillRectangle(&rect(x - h, y - h, x + h, y + h), self.color(c));
+            }
+        } else {
+            self.rt.FillEllipse(&circle(cx, cy, r), self.color(c));
+        }
+    }
+
+    /// Discos del buscador: un segmento por disco; cada uno encendido lleva
+    /// su carro (varios a la vez, no uno solo como en los selectores).
+    unsafe fn paint_drives(&self, idx: usize, title: &str, icon: &[Sh], t: f32, b: f32) {
+        let hovered = self.row_state(idx, t, b, 4.0);
+        let n = self.drives.len();
+        let on: Vec<bool> = (0..n).map(|i| self.drive_on(i)).collect();
+        let off: Vec<String> = (0..n).filter(|&i| !on[i]).map(|i| format!("{}:", self.drives[i])).collect();
+        let lit = !off.is_empty();
+        self.icon(icon, ICON_X, (t + ROW / 2.0 - ICON / 2.0).round(), if lit { HI } else { MID });
+        let tw = RIGHT_X - TEXT_X;
+        self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
+        let note = if n == 0 {
+            "No fixed drives found".to_owned()
+        } else if off.is_empty() {
+            "Every fixed drive; click one to leave it out".to_owned()
+        } else {
+            format!("Leaving out {} (click to add it back)", off.join(", "))
+        };
+        self.text(&note, &self.fmts.sub, TEXT_X, t + 25.0, tw, LO);
+        let (l, st, r, sb) = seg_box(t);
+        self.slot(l, st, r, sb, mix(BEZEL, MID, if hovered { 0.35 } else { 0.0 }));
+        if n == 0 {
+            return;
+        }
+        let sw = (r - l) / n as f32;
+        for i in 1..n {
+            let x = (l + sw * i as f32).round() + 0.5;
+            self.line(pt(x, sb - 3.0), pt(x, sb - 7.0), 1.0, rgb(BEZEL));
+            self.line(pt(x, st + 3.0), pt(x, st + 5.0), 1.0, rgb(BEZEL));
+        }
+        let over = if hovered { seg_at(self.mouse_x, n) } else { None };
+        let pressed = hovered && self.pressed == Some(idx);
+        let focused = self.keyboard && self.focus == idx && self.is_active();
+        for (i, letter) in self.drives.iter().enumerate() {
+            let (cl, cr) = (l + sw * i as f32 + 2.0, l + sw * (i as f32 + 1.0) - 2.0);
+            if on[i] {
+                let down = if pressed && over == Some(i) { 0.5 } else { 0.0 };
+                self.carriage(cl, st + 2.0 + down, cr, sb - 2.0 + down, if over == Some(i) { 1.0 } else { 0.0 }, 3.5);
+                let ly = (sb - 5.0).round() + 0.5;
+                self.line(pt(cl + 8.0, ly), pt(cr - 8.0, ly), 1.25, rgb(accent()));
+            }
+            if focused && i == self.drive_cur {
+                let fr = rrect(cl - 1.0, st + 1.0, cr + 1.0, sb - 1.0, 4.0);
+                self.rt.DrawRoundedRectangle(&raw const fr, self.color(rgb(HI)), 1.5, None);
+            }
+            let c = if on[i] {
+                rgb(HI)
+            } else if over == Some(i) {
+                rgb(MID)
+            } else {
+                mix(LO, FAINT, 0.4)
+            };
+            let wide: Vec<u16> = format!("{letter}:").encode_utf16().collect();
+            self.rt.DrawText(
+                &wide,
+                &self.fmts.seg,
+                &rect(l + sw * i as f32, st + 4.0, l + sw * (i as f32 + 1.0), sb),
                 self.color(c),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -2014,7 +2321,7 @@ impl Ui {
             (Pick::Timer, _) => "0.5 ms all the time, even with this window closed".into(),
             (Pick::Player, CUSTOM) => "Any https:// music site; type it below".into(),
             (Pick::Player, 4) => "No player: no browser processes at all".into(),
-            (Pick::Player, _) => "The player reloads when you change it".into(),
+            (Pick::Player, _) => "Click here to open it; it reloads when you change it".into(),
             (Pick::Screen, 0) => "Turn the screen off when you step away".into(),
             (Pick::Screen, _) => {
                 format!("Screen off after {} min idle; music keeps playing", self.vals.screen_minutes)
@@ -2022,6 +2329,14 @@ impl Ui {
             (Pick::Taskbar, 0) => "As Windows paints it".into(),
             (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
             (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
+            (Pick::Awake, _) => format!("Stays in memory {} min after you close it", self.vals.search_minutes),
+            (Pick::Style, 0) => "Audio bars in the accent color".into(),
+            (Pick::Style, 1) => "Cover colors and five waves; Ctrl + wheel on the widget".into(),
+            (Pick::Accent, i) if Accent::ALL.get(i) == Some(&Accent::Windows) => {
+                "Follows Windows, across the whole app".into()
+            }
+            (Pick::Accent, i) => format!("{}, across the whole app", pick.labels()[i]),
+            (Pick::Style, _) => "One UI 9 layered waves; Ctrl + wheel on the widget".into(),
         }
     }
 
@@ -2030,7 +2345,7 @@ impl Ui {
         let (l, ft, r, fb) = field_box(t);
         let focused = GetFocus() == self.edit;
         let edge_c = if self.url_error {
-            ACCENT
+            ERROR
         } else if focused {
             MID
         } else {
@@ -2039,7 +2354,7 @@ impl Ui {
         let edge_c = if edge_c == CARD_EDGE { BEZEL } else { edge_c };
         self.slot(l, ft, r, fb, rgb(edge_c));
         let (note, c) = if self.url_error {
-            ("Use an https:// address, e.g. https://tidal.com", ACCENT)
+            ("Use an https:// address, e.g. https://tidal.com", ERROR)
         } else if self.vals.custom_url.is_empty() {
             ("Press Enter to open it", LO)
         } else {
@@ -2080,170 +2395,126 @@ impl Ui {
         hovered
     }
 
-    /// Flecha de 1 px girada `a` radianes (0 = hacia abajo).
-    unsafe fn chevron_at(&self, cx: f32, cy: f32, a: f32, c: D2D1_COLOR_F) {
-        let (ca, sa) = (a.cos(), a.sin());
-        let rot = |x: f32, y: f32| pt(cx + x * ca - y * sa, cy + x * sa + y * ca);
-        let pts = [rot(-3.5, -1.75), rot(0.0, 1.75), rot(3.5, -1.75)];
-        let b = self.color(c);
-        self.rt.DrawLine(pts[0], pts[1], b, 1.25, None);
-        self.rt.DrawLine(pts[1], pts[2], b, 1.25, None);
-    }
-
-    unsafe fn paint_expander(&self, idx: usize, f: Fold, title: &str, t: f32, b: f32) {
-        let mid = f32::midpoint(t, b);
-        match f {
-            // De borde a borde de la placa, como la regla de las secciones.
-            Fold::Advanced => self.paint_fold_rule(idx, f, title, mid, W, PAD + 0.5),
-            Fold::Saved => self.paint_fold_link(idx, title, mid),
-            Fold::System => {
-                // La misma regla, girada: se lee de abajo arriba y "abajo"
-                // (hacia lo que se despliega) apunta a la derecha, al panel.
-                // x local 0 = abajo de la barra; y local 0 = su centro.
-                let m = Matrix3x2 { M11: 0.0, M12: -1.0, M21: 1.0, M22: 0.0, M31: RAIL_X, M32: b - self.scroll };
-                self.rt.SetTransform(&raw const m);
-                self.paint_fold_rule(idx, f, title, 0.0, b - t, 1.0);
+    /// Selector de pestañas: un raíl fresado con una estación por página, un
+    /// carro de metal que corre de una a otra y, debajo, la regla graduada
+    /// con su índice, del acento, como la escala y la aguja del dial.
+    unsafe fn paint_tabs(&self, idx: usize, t: f32, b: f32) {
+        let (l, r) = (PAD, W - PAD);
+        let rb = t + RAIL_H;
+        // Marco de metal y, dentro, la ranura hundida.
+        let frame = rrect(l, t, r, rb, 7.0);
+        let metal = [(0.0, mix(BEZEL, MID, 0.22)), (0.12, rgb(BEZEL)), (1.0, mix(BEZEL, BG, 0.55))];
+        self.fill_metal(&frame, t, rb, &metal);
+        let (il, it, ir, ib) = (l + 3.0, t + 3.0, r - 3.0, rb - 3.0);
+        let bed = rrect(il, it, ir, ib, 4.5);
+        self.fill_metal(&bed, it, ib, &[(0.0, rgb(0x0005_0507)), (0.25, mix(FACE, BG, 0.5)), (1.0, rgb(FACE))]);
+        self.rt.DrawRoundedRectangle(&raw const bed, self.color(rgba(0, 0.7)), 1.0, None);
+        let over = if self.hover == Some(idx) { tab_at(self.mouse_x) } else { None };
+        for (i, tab) in TABS.iter().enumerate() {
+            let (x, xr) = tab_span(i);
+            // Junta entre estaciones: un surco oscuro con su filo de luz.
+            if i > 0 {
+                let gx = x.round() + 0.5;
+                self.line(pt(gx, it + 6.0), pt(gx, ib - 6.0), 1.0, rgba(0, 0.8));
+                self.line(pt(gx + 1.0, it + 6.0), pt(gx + 1.0, ib - 6.0), 1.0, rgb(CARD_EDGE));
+            }
+            if over == Some(*tab) && self.view.tab != *tab {
+                let down = self.pressed == Some(idx);
+                let glow = rrect(x + 4.0, it + 2.0, xr - 3.0, ib - 2.0, 4.0);
+                self.rt.FillRoundedRectangle(&raw const glow, self.color(rgba(HI, if down { 0.03 } else { 0.06 })));
             }
         }
+        let (sl, sr) = sled_span(self.tab_pos);
+        self.paint_sled(sl + 4.5, it + 1.5, sr - 3.5, ib - 1.5);
+        // Icono y rótulo de cada estación: se encienden al pasar el carro.
+        for (i, tab) in TABS.iter().enumerate() {
+            let (x, xr) = tab_span(i);
+            let near = (1.0 - (self.tab_pos - i as f32).abs()).clamp(0.0, 1.0);
+            let base = if over == Some(*tab) { rgb(HI) } else { mix(LO, MID, 0.25) };
+            let ink = lerp(base, rgb(HI), near);
+            let tw = self.text_width(tab.label(), &self.fmts.cap);
+            let ix = f32::midpoint(x, xr) + 0.5 - (TAB_ICON + TAB_GAP + tw) / 2.0;
+            self.icon_at(tab.icon(), ix.round(), it + 6.5, TAB_ICON, ink);
+            let tx = ix + TAB_ICON + TAB_GAP;
+            let wide: Vec<u16> = tab.label().encode_utf16().collect();
+            self.rt.DrawText(
+                &wide,
+                &self.fmts.cap,
+                &rect(tx, it + 7.0, tx + tw + 2.0, ib),
+                self.color(ink),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        self.paint_scale(l, r, rb + 4.0, f32::midpoint(sl, sr) + 0.5);
+        if self.keyboard && self.focus == idx && self.is_active() {
+            let ring = rrect(l - 2.5, t - 2.5, r + 2.5, rb + 2.5, 9.0);
+            self.rt.DrawRoundedRectangle(&raw const ring, self.color(rgb(HI)), 1.5, None);
+        }
+        let _ = b;
     }
 
-    /// "Where settings are saved" como un enlace pequeño: `› Where settings…`.
-    /// Con el ratón encima, un subrayado de 1 px corre de izquierda a
-    /// derecha; al abrir, la flecha gira un cuarto de vuelta y una línea en
-    /// escuadra baja hasta la ruta, que aparece fundiéndose.
-    unsafe fn paint_fold_link(&self, idx: usize, title: &str, mid: f32) {
-        let i = Fold::Saved as usize;
-        let (g, f) = (self.glow[i], self.fold_anim[i]);
-        let pressed = self.pressed == Some(idx) && self.hover == Some(idx);
-        let ink = if pressed { rgb(HI) } else { mix(LO, MID, g.max(f * 0.6)) };
-        let cx = PAD + 8.0;
-        // De "derecha" (-90°) a "abajo" (0°).
-        self.chevron_at(cx, mid + 0.5, -PI / 2.0 * (1.0 - f), ink);
-        let x = PAD + 18.0;
-        let tw = self.text_width(title, &self.fmts.sub);
-        let wide: Vec<u16> = title.encode_utf16().collect();
-        self.rt.DrawText(
-            &wide,
-            &self.fmts.sub,
-            &rect(x, mid - 8.5, x + tw + 1.0, mid + 12.0),
-            self.color(ink),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-        let uy = (mid + 8.0).round() + 0.5;
-        if g > 0.01 {
-            let e = 1.0 - (1.0 - g) * (1.0 - g);
-            self.line(pt(x, uy), pt(x + tw * e, uy), 1.0, mix(BG, LO, g));
+    /// Rellena `shape` con un degradado vertical de `t` a `b`.
+    unsafe fn fill_metal(&self, shape: &D2D1_ROUNDED_RECT, t: f32, b: f32, stops: &[(f32, D2D1_COLOR_F)]) {
+        match self.linear(pt(0.0, t), pt(0.0, b), stops) {
+            Some(g) => self.rt.FillRoundedRectangle(shape, &g),
+            None => self.rt.FillRoundedRectangle(shape, self.color(rgb(BEZEL))),
         }
-        // La versión, al pie y a la derecha (antes iba en la cabecera).
+    }
+
+    /// El carro: bloque de metal con bisel, surcos de agarre en los cantos y
+    /// el testigo de acento al pie.
+    unsafe fn paint_sled(&self, l: f32, t: f32, r: f32, b: f32) {
+        // Sombra de contacto y resplandor del testigo sobre la ranura.
+        for (g, a) in [(3.0, 0.25), (1.5, 0.45)] {
+            let sh = rrect(l - g, t - g + 1.5, r + g, b + g, 5.0 + g);
+            self.rt.FillRoundedRectangle(&raw const sh, self.color(rgba(0, a)));
+        }
+        let body = rrect(l, t, r, b, 5.0);
+        let steel = [
+            (0.0, mix(BEZEL, LO, 0.62)),
+            (0.45, mix(BEZEL, LO, 0.25)),
+            (0.5, mix(BEZEL, LO, 0.14)),
+            (1.0, mix(BEZEL, BG, 0.3)),
+        ];
+        self.fill_metal(&body, t, b, &steel);
+        let rim = rrect(l + 0.5, t + 0.5, r - 0.5, b - 0.5, 4.5);
+        self.rt.DrawRoundedRectangle(&raw const rim, self.color(mix(FAINT, LO, 0.35)), 1.0, None);
+        self.line(pt(l + 5.0, t + 1.5), pt(r - 5.0, t + 1.5), 1.0, mix(LO, MID, 0.7));
+        // Agarre: dos surcos en cada canto, con su filo de luz.
+        for d in [2.5, 5.0] {
+            for x in [l + d, r - d - 1.0] {
+                self.line(pt(x, t + 6.0), pt(x, b - 7.0), 1.0, rgba(0, 0.5));
+                self.line(pt(x + 1.0, t + 6.0), pt(x + 1.0, b - 7.0), 1.0, rgba(HI, 0.12));
+            }
+        }
+        // Testigo.
+        let y = b - 2.5;
+        for (w, a) in [(5.0, 0.12), (3.0, 0.2)] {
+            self.line(pt(l + 12.0, y), pt(r - 12.0, y), w, rgba(accent(), a));
+        }
+        self.line(pt(l + 12.0, y), pt(r - 12.0, y), 1.5, rgb(accent()));
+    }
+
+    /// Regla bajo el raíl: una marca cada 6 px, mayor cada cinco. Las que
+    /// tiene cerca el índice (en `at`) se encienden.
+    unsafe fn paint_scale(&self, l: f32, r: f32, y: f32, at: f32) {
+        let n = ((r - l) / 6.0).round() as usize;
+        for k in 0..=n {
+            let x = l + (r - l) * k as f32 / n as f32;
+            let len = if k % 5 == 0 { 5.0 } else { 3.0 };
+            let near = (1.0 - (x - at).abs() / 44.0).clamp(0.0, 1.0);
+            let x = x.round().clamp(l + 1.0, r) - 0.5;
+            self.line(pt(x, y), pt(x, y + len), 1.0, mix(FAINT, accent(), near));
+        }
+        self.fill_poly(&[pt(at - 3.5, y - 3.5), pt(at + 3.5, y - 3.5), pt(at, y + 2.0)], rgb(accent()));
+    }
+
+    /// Pie: dónde se guardan los ajustes y, a la derecha, la versión.
+    unsafe fn paint_footer(&self, t: f32) {
+        self.text(r"%APPDATA%\MusicRG\settings.json", &self.fmts.sub, PAD, t + 10.0, 300.0, LO);
         let v = concat!("v", env!("CARGO_PKG_VERSION"));
-        // Termina a la misma distancia del borde que la flecha de la izquierda.
-        self.text(v, &self.fmts.small_r, W - PAD - 4.0 - 120.0, mid - 8.0, 120.0, FAINT);
-        if self.keyboard && self.focus == idx && self.is_active() {
-            let r = rrect(PAD - 2.0, mid - 10.0, x + tw + 8.0, mid + 10.0, 5.0);
-            self.rt.DrawRoundedRectangle(&raw const r, self.color(rgb(HI)), 1.5, None);
-        }
-    }
-
-    /// Ruta de los ajustes, colgando del enlace por una escuadra de 1 px.
-    unsafe fn paint_note(&self, t: f32) {
-        let f = self.fold_anim[Fold::Saved as usize];
-        let (lx, x) = (PAD + 8.5, PAD + 18.0);
-        let y = (t + 9.0).round() + 0.5;
-        let c = mix(BG, FAINT, f);
-        // Baja primero (desde justo debajo de la flecha del enlace) y luego
-        // corre hacia la ruta.
-        let top = t - LINK / 2.0 + 8.0;
-        let down = (f * 2.0).min(1.0);
-        let across = (f * 2.0 - 1.0).clamp(0.0, 1.0);
-        self.line(pt(lx, top), pt(lx, top + (y - top) * down), 1.0, c);
-        if across > 0.0 {
-            self.line(pt(lx, y), pt(lx + (x - 4.0 - lx) * across, y), 1.0, c);
-        }
-        let s = r"%APPDATA%\MusicRG\settings.json";
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        self.rt.DrawText(
-            &wide,
-            &self.fmts.sub,
-            &rect(x, t + 1.0, W - PAD, t + 20.0),
-            self.color(mix(BG, MID, f)),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
-
-    /// "Advanced settings" como una regla fina: `── Advanced settings ⌄ ──`.
-    /// Con el ratón encima, un trazo más claro sale del rótulo y corre hacia
-    /// los dos bordes; al abrir, la flecha gira media vuelta y los extremos
-    /// de la regla se doblan hacia abajo, abrazando lo que se despliega.
-    /// `len` es el largo del tramo e `inset` dónde van los corchetes de cada
-    /// punta (en el centro de un píxel, para que salgan nítidos); la regla
-    /// llega medio píxel más allá, justo al borde de ese píxel. La de System
-    /// va de pie, girada, y de punta a punta.
-    unsafe fn paint_fold_rule(&self, idx: usize, fold: Fold, title: &str, mid: f32, len: f32, inset: f32) {
-        let g = self.glow[fold as usize];
-        let f = self.fold_anim[fold as usize];
-        let pressed = self.pressed == Some(idx) && self.hover == Some(idx);
-        let tw = self.text_width(title, &self.fmts.sub);
-        let (chev, gap, pad) = (8.0, 7.0, 12.0);
-        let group = tw + gap + chev;
-        let gl = ((len - group) / 2.0).round();
-        let gr = gl + group;
-        let y = mid.round() + 0.5;
-        let ink = if pressed { rgb(HI) } else { mix(LO, HI, g) };
-
-        // Regla de base, partida por el rótulo.
-        let (l0, r0) = (inset, len - inset);
-        let (le, re) = (l0 - 0.5, r0 + 0.5);
-        let (la, rb) = (gl - pad, gr + pad);
-        self.line(pt(le, y), pt(la, y), 1.0, rgb(RULE));
-        self.line(pt(rb, y), pt(re, y), 1.0, rgb(RULE));
-        // Trazo encendido: crece del rótulo hacia fuera.
-        if g > 0.01 {
-            let e = 1.0 - (1.0 - g) * (1.0 - g);
-            let c = mix(RULE, MID, 0.55 * g);
-            self.line(pt(la - (la - le) * e, y), pt(la, y), 1.0, c);
-            self.line(pt(rb, y), pt(rb + (re - rb) * e, y), 1.0, c);
-        }
-        // Abierto: los extremos bajan como corchetes (6 px).
-        if f > 0.01 {
-            let d = 6.0 * f;
-            let c = mix(RULE, LO, 0.35 * f);
-            self.line(pt(l0, y), pt(l0, y + d), 1.0, c);
-            self.line(pt(r0, y), pt(r0, y + d), 1.0, c);
-            // Un punto de acento en cada extremo del rótulo.
-            let a = mix(BG, ACCENT, f);
-            self.rt.FillEllipse(&circle(la, y, 1.4 * f), self.color(a));
-            self.rt.FillEllipse(&circle(rb, y, 1.4 * f), self.color(a));
-        }
-
-        // Rótulo y flecha (gira de "abajo" a "arriba").
-        let wide: Vec<u16> = title.encode_utf16().collect();
-        self.rt.DrawText(
-            &wide,
-            &self.fmts.sub,
-            &rect(gl, mid - 8.5, gl + tw + 1.0, mid + 12.0),
-            self.color(ink),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-        self.chevron_at(gr - chev / 2.0, mid + 0.5, PI * f, ink);
-
-        // Foco de teclado: anillo ceñido al rótulo.
-        if self.keyboard && self.focus == idx && self.is_active() {
-            let r = rrect(gl - 8.0, mid - 10.0, gr + 8.0, mid + 10.0, 5.0);
-            self.rt.DrawRoundedRectangle(&raw const r, self.color(rgb(HI)), 1.5, None);
-        }
-    }
-
-    unsafe fn paint_section(&self, name: &str, t: f32, b: f32) {
-        let y = b - 21.0;
-        self.text(name, &self.fmts.section, SECTION_X, y, 200.0, LO);
-        // Regla grabada que sale del rótulo y muere en el borde de la placa.
-        let x = SECTION_X + self.text_width(name, &self.fmts.section) + 10.0;
-        let ry = section_rule_y(b);
-        self.line(pt(x, ry), pt(W - PAD, ry), 1.0, rgb(RULE));
-        let _ = t;
+        self.text(v, &self.fmts.small_r, W - PAD - 100.0, t + 10.0, 100.0, LO);
     }
 
     unsafe fn paint_toggle(&self, idx: usize, key: Key, title: &str, icon: &[Sh], t: f32, b: f32) {
@@ -2257,7 +2528,7 @@ impl Ui {
         let tw = RIGHT_X - SW_W - 14.0 - TEXT_X;
         self.text(title, &self.fmts.title, TEXT_X, t + 6.0, tw, HI);
         let sub = subtitle(key, self);
-        let sub_c = if key == Key::Global && self.global_failed { ACCENT } else { LO };
+        let sub_c = if key == Key::Global && self.global_failed { ERROR } else { LO };
         self.text(&sub, &self.fmts.sub, TEXT_X, t + 25.0, tw, sub_c);
         let h = slot(idx).map_or(0.0, |i| self.sw_hover[i]);
         let pressed = hovered && self.pressed == Some(idx);
@@ -2297,7 +2568,7 @@ impl Ui {
         // Línea encendida: de la izquierda de la ranura hasta el carro.
         if e > 0.01 {
             let ly = cy.round() + 0.5;
-            self.line(pt(x + 4.0, ly), pt(cl, ly), 1.25, mix(FACE, ACCENT, e));
+            self.line(pt(x + 4.0, ly), pt(cl, ly), 1.25, mix(FACE, accent(), e));
         }
         // Halo del carro sobre la ranura (sombra de contacto).
         let shadow = rrect(cl - 0.5, ct + 0.5, cl + cw + 0.5, ct + ch + 1.0, 3.0);
@@ -2321,8 +2592,8 @@ impl Ui {
         // Testigo: apagado, un punto gris; encendido, el acento.
         let lx = cl + cw - 3.5;
         let lamp = circle(lx, ct + ch / 2.0 - 1.0, 1.6);
-        self.rt.FillEllipse(&raw const lamp, self.color(mix(FACE, ACCENT, e)));
-        self.rt.DrawEllipse(&raw const lamp, self.color(mix(BEZEL, ACCENT, e)), 0.75, None);
+        self.rt.FillEllipse(&raw const lamp, self.color(mix(FACE, accent(), e)));
+        self.rt.DrawEllipse(&raw const lamp, self.color(mix(BEZEL, accent(), e)), 0.75, None);
     }
 
     fn is_active(&self) -> bool {
@@ -2377,8 +2648,8 @@ impl Ui {
         // allá de la punta de la aguja, que así nunca las tapa.
         let track = r - 15.0;
         self.arc(cx, cy, track, START, START + SWEEP, 3.0, rgba(0, 0.55));
-        self.arc(cx, cy, track, START, self.needle, 7.0, rgba(ACCENT, 0.12));
-        self.arc(cx, cy, track, START, self.needle, 2.5, rgb(ACCENT));
+        self.arc(cx, cy, track, START, self.needle, 7.0, rgba(accent(), 0.12));
+        self.arc(cx, cy, track, START, self.needle, 2.5, rgb(accent()));
         // Marcas por dentro del canal: cada octava (mayor) partida en cuartos.
         // La cifra más cerca de la aguja se enciende.
         let labels = ["16", "8", "4", "2", "1", ".5"];
@@ -2416,10 +2687,10 @@ impl Ui {
             ]
         };
         self.fill_poly(&needle(2.0), rgba(0, 0.5));
-        self.fill_poly(&needle(0.0), rgb(ACCENT));
+        self.fill_poly(&needle(0.0), rgb(accent()));
         self.line(at(2.0, 0.0, 0.0), at(len - 6.0, 0.0, 0.0), 0.6, rgba(HI, 0.35));
         let weight = at(-10.5, 0.0, 0.0);
-        self.rt.FillEllipse(&circle(weight.X, weight.Y, 3.2), self.color(mix(ACCENT, BG, 0.35)));
+        self.rt.FillEllipse(&circle(weight.X, weight.Y, 3.2), self.color(mix(accent(), BG, 0.35)));
         // Eje: tapa de metal y un tornillo cuya ranura gira con la aguja.
         self.rt.FillEllipse(&circle(cx + 0.5, cy + 1.5, 6.5), self.color(rgba(0, 0.45)));
         let cap = circle(cx, cy, 6.5);
@@ -2443,10 +2714,10 @@ impl Ui {
         // Piloto: un LED con su aro; encendido, con halo y un punto de brillo.
         let (lx, ly) = (x + 4.5, top + 12.0);
         if on {
-            self.rt.FillEllipse(&circle(lx, ly, 8.0), self.color(rgba(ACCENT, 0.12)));
+            self.rt.FillEllipse(&circle(lx, ly, 8.0), self.color(rgba(accent(), 0.12)));
         }
         self.rt.FillEllipse(&circle(lx, ly, 4.5), self.color(mix(BEZEL, BG, 0.3)));
-        self.rt.FillEllipse(&circle(lx, ly, 3.0), self.color(if on { rgb(ACCENT) } else { mix(FACE, FAINT, 0.7) }));
+        self.rt.FillEllipse(&circle(lx, ly, 3.0), self.color(if on { rgb(accent()) } else { mix(FACE, FAINT, 0.7) }));
         if on {
             self.rt.FillEllipse(&circle(lx - 1.0, ly - 1.0, 1.0), self.color(rgba(HI, 0.6)));
         }
@@ -2464,7 +2735,7 @@ impl Ui {
         let d_top = f32::midpoint(dt, db) - h / 2.0;
         self.text("ms", &self.fmts.unit, right - 12.0 - unit_w, d_top + h - 14.0, unit_w + 2.0, LO);
         let value = self.res.map_or_else(|| "-.---".to_owned(), |r| fmt_ms(r.cur));
-        let lit = if on { ACCENT } else { MID };
+        let lit = if on { accent() } else { MID };
         let scramble = self.scramble.map(|sc| {
             let frame = (sc.start.elapsed().as_secs_f32() / SCRAMBLE_FRAME) as u32;
             (frame, sc.settle.map(|t| t.elapsed().as_secs_f32()))
@@ -2585,45 +2856,9 @@ fn fmt_ms(units: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        column, content_w, dial_angle, fold_of, layout, slot, toggle_keys, visible, Col, Fold, Item, Key, Open, ITEMS,
-        OCTAVES, PAD, START, SWEEP, TOGGLES,
+        dial_angle, layout, slot, tab_at, tab_of, toggle_keys, visible, Item, Key, Tab, View, ITEMS, OCTAVES, PAD,
+        START, SWEEP, TABS, TOGGLES, W,
     };
-
-    /// Los márgenes de fuera valen `PAD` por todas partes: "Advanced
-    /// settings" queda centrada entre su placa y el pie de la ventana, y con
-    /// System abierto su placa acaba donde la barra, a `PAD` del pie.
-    #[test]
-    fn outer_margins_are_symmetric() {
-        // Tinta (medida en pantalla, a 100 %): el rótulo de una sección va de
-        // la fila `t + 11` a `b - 10`; el de un plegable, de `mid - 5` a
-        // `mid + 6`.
-        let closed = Open::default();
-        let (rows, h) = layout(closed);
-        // Arriba: `PAD` hasta "PERFORMANCE" y 9 px de ella a la placa.
-        assert!((rows[0].0 + 11.0 - PAD).abs() < 0.5, "arriba {}", rows[0].0 + 11.0);
-        let head_gap = rows[1].0 - (rows[0].1 - 9.0);
-        // Abajo, el reflejo: 9 px de la placa a "Advanced settings" y `PAD`
-        // hasta el pie.
-        let adv = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Advanced, _))).unwrap_or(0);
-        let mid = f32::midpoint(rows[adv].0, rows[adv].1);
-        assert!((mid - 5.0 - rows[adv - 1].1 - head_gap).abs() < 0.5, "hueco {head_gap}, regla {mid}");
-        assert!((h - (mid + 7.0) - PAD).abs() < 0.5, "regla {mid}, alto {h}");
-
-        // Con System abierto, su placa queda a `PAD` (±1) del pie.
-        let system = Open { system: true, ..closed };
-        let (rows, h_sys) = layout(system);
-        let side = (0..ITEMS.len()).filter(|&i| column(i) == Col::Side);
-        let side_bottom = side.map(|i| rows[i].1).fold(0.0, f32::max);
-        assert!((h_sys - side_bottom - PAD).abs() <= 1.0, "panel {side_bottom}, alto {h_sys}");
-
-        // Con Advanced abierto, el enlace del final va igual que la regla.
-        let adv_open = Open { advanced: true, ..closed };
-        let (rows, h_adv) = layout(adv_open);
-        let link = ITEMS.iter().position(|it| matches!(it, Item::Expander(Fold::Saved, _))).unwrap_or(0);
-        let mid = f32::midpoint(rows[link].0, rows[link].1);
-        assert!((mid - 5.0 - rows[link - 1].1 - head_gap).abs() < 0.5);
-        assert!((h_adv - (mid + 7.0) - PAD).abs() < 0.5);
-    }
 
     #[test]
     fn dial_is_logarithmic_in_octaves() {
@@ -2647,65 +2882,135 @@ mod tests {
             assert_eq!(slot(i).is_some(), matches!(it, Item::Toggle(..)));
         }
         assert_eq!((0..ITEMS.len()).filter_map(slot).max(), Some(TOGGLES - 1));
-        // Todo desplegado puede no caber en pantallas bajas: entonces la
-        // ventana se queda en el alto de la pantalla y se desplaza con la
-        // rueda. Aun así, que no pase de unos 1150 px.
-        let all = Open { advanced: true, saved: true, system: false, custom: true };
-        let (rows, h) = layout(all);
-        assert_eq!(rows.len(), ITEMS.len());
-        // En cada columna, las filas van una tras otra sin pisarse.
-        for col in [Col::Main, Col::Side] {
-            let mine: Vec<_> = (0..ITEMS.len()).filter(|&i| column(i) == col).map(|i| rows[i]).collect();
-            assert!(mine.windows(2).all(|w| w[0].1 <= w[1].0));
-        }
-        assert!(h < 1150.0, "alto {h}");
     }
 
+    /// Cada pestaña enseña lo suyo (y las pestañas y el pie, siempre), sin
+    /// filas que se pisen, y cabe entera en una pantalla de 768 px.
     #[test]
-    fn folds_start_closed_and_hide_their_items() {
-        let closed = Open::default();
-        let (rows, h_closed) = layout(closed);
-        assert!(matches!(ITEMS[0], Item::Section("PERFORMANCE")));
-        // Plegado, solo se ve Performance, "Advanced settings" y la barra
-        // lateral de System.
-        for (i, row) in rows.iter().enumerate() {
-            let always = matches!(ITEMS[i], Item::Expander(Fold::Advanced | Fold::System, _));
-            let hidden = fold_of(i).is_some() && !always;
-            assert_eq!(!visible(i, closed), hidden, "elemento {i}");
-            if column(i) != Col::Rail {
-                assert_eq!(row.1 - row.0 < 0.5, hidden, "elemento {i}");
+    fn each_tab_shows_only_its_page_and_fits() {
+        for tab in TABS {
+            for custom in [false, true] {
+                let view = View { tab, custom };
+                let (rows, h) = layout(view);
+                assert_eq!(rows.len(), ITEMS.len());
+                assert!(rows.windows(2).all(|w| w[0].1 <= w[1].0));
+                for (i, (t, b)) in rows.iter().enumerate() {
+                    let mine = tab_of(i).is_none_or(|x| x == tab);
+                    let field = matches!(ITEMS[i], Item::UrlField);
+                    assert_eq!(visible(i, view), mine && (custom || !field), "elemento {i}");
+                    assert_eq!(b - t > 0.5, visible(i, view), "elemento {i}");
+                }
+                assert!(h < 480.0, "{tab:?}: alto {h}");
             }
         }
-        // Plegada (como se abre) cabe en cualquier pantalla de 768 px.
-        assert!(h_closed < 450.0, "alto plegado {h_closed}");
-        let open = |advanced, saved, system| Open { advanced, saved, system, custom: false };
-        let (_, h_adv) = layout(open(true, false, false));
-        let (_, h_saved) = layout(open(true, true, false));
-        let (_, h_saved_only) = layout(open(false, true, false));
-        assert!(h_adv > h_closed + 300.0 && h_saved > h_adv);
-        assert!((h_saved_only - h_closed).abs() < 0.5);
+        assert!(tab_of(0).is_none() && tab_of(ITEMS.len() - 1).is_none());
     }
 
+    /// Todos los ajustes están en alguna pestaña, y ninguna está vacía.
     #[test]
-    fn system_opens_sideways_without_growing_much() {
-        let closed = Open::default();
-        let system = Open { system: true, ..closed };
-        let (rows, h) = layout(system);
-        // Todo System va en el panel lateral, empezando arriba.
-        let side: Vec<usize> = (0..ITEMS.len()).filter(|&i| column(i) == Col::Side).collect();
-        assert!(side.iter().all(|&i| visible(i, system)));
-        assert!(side.iter().any(|&i| matches!(ITEMS[i], Item::Section("SYSTEM"))));
-        assert!((rows[side[0]].0 - rows[0].0).abs() < 0.5);
-        // Crece hacia el lado; de alto, nada: el panel cabe en la ventana
-        // plegada.
-        assert!(content_w(system) > content_w(closed) + 400.0);
-        let (closed_rows, h_closed) = layout(closed);
-        assert!((h - h_closed).abs() < 0.5, "alto con System {h}, plegada {h_closed}");
-        // La barra mide lo mismo abra lo que se abra.
-        let rail = (0..ITEMS.len()).find(|&i| column(i) == Col::Rail).unwrap_or(0);
-        let (rows_adv, _) = layout(Open { advanced: true, ..closed });
-        assert_eq!(rows_adv[rail], closed_rows[rail]);
-        assert_eq!(rows[rail], closed_rows[rail]);
-        assert!(closed_rows[rail].1 - closed_rows[rail].0 > 200.0);
+    fn every_setting_lives_in_one_tab() {
+        for tab in TABS {
+            assert!((0..ITEMS.len()).any(|i| tab_of(i) == Some(tab) && super::interactive(i)), "{tab:?} vacía");
+        }
+        for pick in super::PICKS {
+            assert_eq!(ITEMS.iter().filter(|it| matches!(it, Item::Choice(p, ..) if *p == pick)).count(), 1);
+        }
+    }
+
+    /// Las estaciones llenan el raíl y el carro encaja justo en cada una.
+    #[test]
+    fn stations_fill_the_rail_and_fit_the_sled() {
+        assert!((super::TAB_W.iter().sum::<f32>() - (W - 2.0 * PAD)).abs() < 0.01);
+        for (i, tab) in TABS.into_iter().enumerate() {
+            assert_eq!(tab as usize, i, "el orden de `TABS` es el de `Tab`");
+            let (l, r) = super::tab_span(i);
+            assert_eq!(tab_at(f32::midpoint(l, r)), Some(tab));
+            let (sl, sr) = super::sled_span(i as f32);
+            assert!((sl - l).abs() < 0.01 && (sr - r).abs() < 0.01);
+        }
+        assert_eq!(tab_at(PAD - 1.0), None);
+        assert_eq!(tab_at(W - PAD + 1.0), None);
+        assert_eq!(tab_at(PAD), Some(Tab::Performance));
+        assert_eq!(View::default().tab, TABS[0], "se abre en la principal");
+    }
+
+    /// El carro llega a su muesca pasándose solo un poco, aun a 30 Hz.
+    #[test]
+    fn the_sled_settles_with_a_small_overshoot() {
+        let (mut x, mut v, mut top) = (0.0f32, 0.0, 0.0f32);
+        for _ in 0..100 {
+            (x, v) = super::spring(x, v, 4.0, 0.005);
+            top = top.max(x);
+        }
+        assert!((x - 4.0).abs() < 0.01 && v.abs() < 0.1, "x {x}, v {v}");
+        assert!(top > 4.0 && top < 4.3, "se pasa hasta {top}");
+    }
+
+    /// `cargo test --release tab_switch_frames -- --ignored --nocapture`:
+    /// abre la ventana de verdad y mide los fotogramas al cambiar de pestaña.
+    #[test]
+    #[ignore = "abre una ventana y mide"]
+    fn tab_switch_frames() {
+        use super::*;
+        use std::time::Instant;
+        // SAFETY: todo en este hilo, que es el dueño de la ventana.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = create_window().expect("ventana");
+            let hooks = Hooks { read: Box::new(Values::default), write: Box::new(|_| {}), open_music: Box::new(|| {}) };
+            UI.with(|u| *u.borrow_mut() = Ui::new(hwnd, hooks));
+            with_ui(|ui| ui.place());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+            let t = Instant::now();
+            for _ in 0..60 {
+                let _ = DwmFlush();
+            }
+            println!("dpi {}, refresco {:.2} ms", GetDpiForWindow(hwnd), ms(t) / 60.0);
+            for (from, to) in [(0, 4), (4, 0), (0, 4), (4, 0), (0, 1), (1, 2), (2, 3), (3, 4)] {
+                with_ui(|ui| {
+                    ui.view.tab = TABS[from];
+                    ui.snap();
+                    ui.relayout();
+                });
+                let _ = UpdateWindow(hwnd);
+                for _ in 0..5 {
+                    let _ = DwmFlush();
+                }
+                with_ui(|ui| ui.set_tab(TABS[to]));
+                let (mut tick, mut paint, mut frame, mut other) = (vec![], vec![], vec![], 0.0f32);
+                let mut last = Instant::now();
+                let mut msg = MSG::default();
+                while with_ui(|ui| ui.animating).unwrap_or(false) {
+                    // Como en `thread_main`.
+                    if PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() && msg.message != WM_PAINT {
+                        let t = Instant::now();
+                        DispatchMessageW(&raw const msg);
+                        other += ms(t);
+                        continue;
+                    }
+                    let t = Instant::now();
+                    with_ui(|ui| ui.tick());
+                    tick.push(ms(t));
+                    let t = Instant::now();
+                    let _ = UpdateWindow(hwnd);
+                    paint.push(ms(t));
+                    let _ = DwmFlush();
+                    frame.push(ms(last));
+                    last = Instant::now();
+                }
+                let st = |v: &[f32]| (v.iter().sum::<f32>() / v.len() as f32, v.iter().copied().fold(0.0, f32::max));
+                println!(
+                    "{from}->{to}: {} fotogramas, {} tardíos (>7 ms); mover {:.1?}, pintar {:.1?}, fotograma {:.1?} (media, max); mensajes {other:.0} ms",
+                    frame.len(),
+                    frame.iter().filter(|f| **f > 7.0).count(),
+                    st(&tick),
+                    st(&paint),
+                    st(&frame)
+                );
+            }
+            UI.with(|u| drop(u.borrow_mut().take()));
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

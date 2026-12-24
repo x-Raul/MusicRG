@@ -18,8 +18,8 @@ use crate::menu_icons::{dark_menu, image, Icon};
 use crate::overlay::{NowPlaying, Overlay};
 use crate::panel::{self, Change, Key};
 use crate::settings::Player;
-use crate::settings::{self, Settings, TaskbarStyle, SCREEN_MINUTES};
-use crate::{autostart, awake, on_top, player, screen, show, taskbar, timer, updater};
+use crate::settings::{self, Settings, TaskbarStyle, WidgetStyle, SCREEN_MINUTES};
+use crate::{autostart, awake, mixer, on_top, player, screen, show, taskbar, timer, updater};
 
 /// Máximo de caracteres de la cabecera, contando la elipsis: no más ancha
 /// que "Show other apps in widget", para que el menú no se ensanche.
@@ -218,11 +218,22 @@ fn taskbar_label(t: TaskbarStyle) -> &'static str {
     }
 }
 
+/// Texto de cada estilo del widget en el menú.
+fn style_label(w: WidgetStyle) -> &'static str {
+    match w {
+        WidgetStyle::Classic => "Style: Classic",
+        WidgetStyle::Dynamic => "Style: Dynamic",
+        WidgetStyle::V2 => "Style: Pro",
+    }
+}
+
 /// Casillas de ajustes del menú de la bandeja.
 struct Toggles {
     widget: CheckMenuItem<Wry>,
     others: CheckMenuItem<Wry>,
     flat: CheckMenuItem<Wry>,
+    /// Estilo del widget, como opciones (`WidgetStyle::ALL`).
+    style: Vec<CheckMenuItem<Wry>>,
     caps: CheckMenuItem<Wry>,
     /// Fondo de la barra de tareas, como opciones (`TaskbarStyle::ALL`).
     taskbar: Vec<CheckMenuItem<Wry>>,
@@ -239,6 +250,11 @@ impl Toggles {
             widget: check("widget", "Taskbar widget", prefs.widget)?,
             others: check("others", "Show other apps in widget", prefs.others)?,
             flat: check("flat", "Flat audio bars", prefs.flat)?,
+            style: WidgetStyle::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, w)| check(&format!("style:{i}"), style_label(*w), false))
+                .collect::<tauri::Result<_>>()?,
             caps: check("caps", "Caps Lock toast", prefs.caps)?,
             taskbar: TaskbarStyle::ALL
                 .iter()
@@ -292,6 +308,9 @@ impl Toggles {
         for (item, t) in self.taskbar.iter().zip(TaskbarStyle::ALL) {
             let _ = item.set_checked(t == s.taskbar);
         }
+        for (item, w) in self.style.iter().zip(WidgetStyle::ALL) {
+            let _ = item.set_checked(w == s.style);
+        }
     }
 }
 
@@ -322,19 +341,31 @@ struct Checks {
 /// llamar desde cualquier hilo: nada de aquí espera al hilo principal.
 fn apply_settings(app: &AppHandle, prefs: Settings) {
     let state = app.state::<Prefs>();
-    *lock(&state.cur) = prefs;
+    let old = std::mem::replace(&mut *lock(&state.cur), prefs);
     let overlay = app.state::<Overlay>();
+    if old.accent != prefs.accent {
+        prefs.accent.activate();
+        overlay.accent_changed();
+        crate::media::page_accent();
+    }
     overlay.set_widget(prefs.widget);
     overlay.set_caps(prefs.caps);
     overlay.set_others(prefs.others);
     app.state::<Header>().set_others(prefs.others);
     overlay.set_flat(prefs.flat);
+    overlay.set_style(prefs.style);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.eval(format!("window.__rg&&window.__rg.setDynamic('{}')", prefs.style.key()));
+    }
     awake::set(prefs.keep_awake);
     screen::set(prefs.screen_care, settings::screen_off_minutes());
     taskbar::set(prefs.taskbar);
     on_top::set(app, prefs.on_top);
     timer::set_mode(prefs.timer);
     player::set_enabled(prefs.free_idle);
+    crate::quicklook::explorer::set_enabled(prefs.quicklook_explorer);
+    crate::ai::set_enabled(prefs.ai);
+    crate::search::set_skip(prefs.search_skip);
     if let Some(dir) = &state.dir {
         settings::save(dir, prefs);
     }
@@ -353,6 +384,24 @@ pub fn toggle_on_top(app: &AppHandle) -> bool {
     on
 }
 
+/// Cambia el estilo del widget (Ctrl + rueda sobre él): lo guarda y lo
+/// refleja en la bandeja, la ventana de ajustes y la página. Desde cualquier hilo.
+pub fn set_style(app: &AppHandle, style: WidgetStyle) {
+    let mut prefs = current(app);
+    if prefs.style == style {
+        return;
+    }
+    prefs.style = style;
+    apply_settings(app, prefs);
+    panel::refresh();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(checks) = handle.try_state::<Checks>() {
+            checks.toggles.show(current(&handle));
+        }
+    });
+}
+
 fn set_key(s: &mut Settings, key: Key, on: bool) {
     match key {
         Key::Widget => s.widget = on,
@@ -361,14 +410,17 @@ fn set_key(s: &mut Settings, key: Key, on: bool) {
         Key::Caps => s.caps = on,
         Key::KeepAwake => s.keep_awake = on,
         Key::FreeIdle => s.free_idle = on,
+        Key::QuickLook => s.quicklook_explorer = on,
+        Key::Ai => s.ai = on,
         Key::Autostart | Key::Global => {}
     }
 }
 
 /// Abre la ventana de ajustes (o la trae al frente).
 pub fn open_settings(app: &AppHandle) {
-    let (reader, writer) = (app.clone(), app.clone());
+    let (reader, writer, music) = (app.clone(), app.clone(), app.clone());
     panel::open(panel::Hooks {
+        open_music: Box::new(move || show(&music)),
         read: Box::new(move || {
             let state = reader.state::<Prefs>();
             let prefs = *lock(&state.cur);
@@ -378,6 +430,7 @@ pub fn open_settings(app: &AppHandle) {
                 autostart: autostart::enabled(),
                 custom_url,
                 screen_minutes: settings::screen_off_minutes(),
+                search_minutes: settings::search_awake_minutes(),
             }
         }),
         write: Box::new(move |change| {
@@ -403,6 +456,22 @@ pub fn open_settings(app: &AppHandle) {
                 Change::Taskbar(style) => {
                     prefs.taskbar = style;
                     apply_settings(&writer, prefs);
+                }
+                Change::Style(style) => {
+                    prefs.style = style;
+                    apply_settings(&writer, prefs);
+                }
+                Change::Accent(accent) => {
+                    prefs.accent = accent;
+                    apply_settings(&writer, prefs);
+                }
+                Change::SearchSkip(mask) => {
+                    prefs.search_skip = mask;
+                    apply_settings(&writer, prefs);
+                }
+                Change::SearchAwake(minutes) => {
+                    settings::set_search_awake_minutes(state.dir.as_deref(), minutes);
+                    crate::search::awake_changed();
                 }
                 Change::ScreenCare(on, minutes) => {
                     settings::set_screen_off_minutes(state.dir.as_deref(), minutes);
@@ -430,6 +499,16 @@ pub fn open_settings(app: &AppHandle) {
     });
 }
 
+/// Abre el mezclador de volumen (desde la bandeja o al pulsar el widget).
+pub fn open_mixer(app: &AppHandle) {
+    let (handle, settings) = (app.clone(), app.clone());
+    mixer::open(mixer::Hooks {
+        // Con el servicio en "Off" no hay música que abrir.
+        open_player: (!player::off(app)).then(|| Box::new(move || show(&handle)) as Box<dyn Fn() + Send>),
+        open_settings: Box::new(move || open_settings(&settings)),
+    });
+}
+
 /// Monta el menú y el icono de la bandeja. Orden (spec 2026-11-25):
 /// cabecera, reproducción, Pinned | Widget ›, casillas | actualizar, mostrar, salir.
 #[allow(clippy::too_many_lines)]
@@ -443,7 +522,6 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
     let next = icon_item("next", "Next", true, Icon::Next)?;
     let prev = icon_item("prev", "Previous", true, Icon::Prev)?;
     let update_item = updater::menu_item(app.handle(), image(Icon::Update, dark))?;
-    let show_item = icon_item("show", "Show MusicRG", true, Icon::Show)?;
     let quit = icon_item("quit", "Quit", true, Icon::Quit)?;
 
     // Primero la última lista guardada; la página la actualiza al cargar.
@@ -462,6 +540,12 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
         &toggles.others,
         &toggles.flat,
         &PredefinedMenuItem::separator(app)?,
+    ])?;
+    for item in &toggles.style {
+        widget_menu.append(item)?;
+    }
+    widget_menu.append_items(&[
+        &PredefinedMenuItem::separator(app)?,
         &toggles.caps,
         &PredefinedMenuItem::separator(app)?,
     ])?;
@@ -477,7 +561,9 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
     }
     let autostart_item =
         CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, autostart::enabled(), None::<&str>)?;
-    let settings_item = icon_item("settings", "Settings\u{2026}", true, Icon::Settings)?;
+    // Los ajustes se abren con un clic izquierdo en el icono.
+    let music_item = icon_item("music", "Music", true, Icon::Music)?;
+    let mixer_item = icon_item("mixer", "Volume mixer\u{2026}", true, Icon::Volume)?;
 
     let menu = Menu::with_items(
         app,
@@ -492,10 +578,10 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
             &widget_menu,
             &power_menu,
             &toggles.on_top,
-            &settings_item,
+            &mixer_item,
+            &music_item,
             &PredefinedMenuItem::separator(app)?,
             &update_item,
-            &show_item,
             &quit,
         ],
     )?;
@@ -505,9 +591,9 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
             (play, Icon::Play),
             (next, Icon::Next),
             (prev, Icon::Prev),
-            (settings_item, Icon::Settings),
+            (mixer_item, Icon::Volume),
+            (music_item, Icon::Music),
             (update_item.clone(), Icon::Update),
-            (show_item, Icon::Show),
             (quit, Icon::Quit),
         ],
         subs: vec![(pins_menu, Icon::Pin), (widget_menu, Icon::Widget), (power_menu, Icon::Power)],
@@ -517,17 +603,18 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
     app.manage(Checks { toggles, autostart: autostart_item });
 
     let mut tray = TrayIconBuilder::with_id("main")
-        .tooltip("MusicRG")
+        .tooltip("RG Tools")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
-            "show" => show(app),
+            // El servicio elegido; con "Off", los ajustes, donde se elige.
+            "music" => show(app),
             "quit" => {
                 taskbar::restore();
                 app.exit(0);
             }
             "update" => updater::on_click(app),
-            "settings" => open_settings(app),
+            "mixer" => open_mixer(app),
             "autostart" => {
                 let checks = app.state::<Checks>();
                 autostart::set(checks.autostart.is_checked().unwrap_or(false));
@@ -562,6 +649,15 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
                     panel::refresh();
                 }
             }
+            id if id.starts_with("style:") => {
+                if let Some(&style) = id[6..].parse::<usize>().ok().and_then(|i| WidgetStyle::ALL.get(i)) {
+                    let mut prefs = *lock(&app.state::<Prefs>().cur);
+                    prefs.style = style;
+                    apply_settings(app, prefs);
+                    app.state::<Checks>().toggles.show(prefs);
+                    panel::refresh();
+                }
+            }
             "widget" | "caps" | "others" | "flat" | "keep_awake" | "on_top" => {
                 let base = *lock(&app.state::<Prefs>().cur);
                 apply_settings(app, app.state::<Checks>().toggles.read(base));
@@ -576,7 +672,7 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
         })
         .on_tray_icon_event(move |tray, event| match event {
             TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
-                show(tray.app_handle());
+                open_settings(tray.app_handle());
             }
             // Antes de que Windows abra el menú (se abre al soltar).
             TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Down, .. } => {
@@ -602,7 +698,7 @@ mod tests {
     use crate::overlay::NowPlaying;
 
     fn np(playing: bool, title: &str, artist: &str) -> NowPlaying {
-        NowPlaying { playing, title: title.into(), artist: artist.into(), art: String::new() }
+        NowPlaying { playing, title: title.into(), artist: artist.into(), ..NowPlaying::default() }
     }
 
     #[test]

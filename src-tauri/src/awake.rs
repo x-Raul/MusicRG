@@ -49,7 +49,7 @@ mod imp {
             Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
             Reason: REASON_CONTEXT_0 {
                 // Windows solo lee el texto; `w!` lo deja en memoria estática.
-                SimpleReasonString: PWSTR(w!("MusicRG: Keep PC awake").as_ptr().cast_mut()),
+                SimpleReasonString: PWSTR(w!("RG Tools: Keep PC awake").as_ptr().cast_mut()),
             },
         };
         // SAFETY: `ctx` es válido durante la llamada y Windows copia el texto.

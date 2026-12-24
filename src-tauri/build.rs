@@ -11,6 +11,7 @@ const ICON_PX: u32 = 16;
 fn main() {
     menu_icons();
     tap_dll();
+    visible_name();
     // La página de Apple Music (remota) solo puede llamar a estos comandos;
     // el permiso se concede en capabilities/apple-music.json.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
@@ -19,6 +20,20 @@ fn main() {
         "pins",
     ])))
     .expect("tauri-build");
+}
+
+/// El nombre que Windows enseña del .exe (Administrador de tareas, mezclador,
+/// propiedades) es "RG Tools". `productName` sigue siendo `MusicRG` porque de
+/// él salen la carpeta de instalación y las claves del registro: cambiarlo
+/// haría que una actualización instalara otra app al lado. Aquí solo se cambia
+/// para los datos de versión que incrusta `tauri-build`.
+fn visible_name() {
+    let mut conf: serde_json::Value = std::env::var("TAURI_CONFIG")
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    conf["productName"] = "RG Tools".into();
+    std::env::set_var("TAURI_CONFIG", conf.to_string());
 }
 
 /// Compila `tap/` (la DLL de "Taskbar background" que se carga en Explorer)

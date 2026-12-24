@@ -20,9 +20,8 @@ pub enum Icon {
     Pin,
     Widget,
     Power,
-    Settings,
+    Volume,
     Update,
-    Show,
     Quit,
 }
 
@@ -38,7 +37,7 @@ macro_rules! tints {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Music,
         Self::Play,
         Self::Next,
@@ -46,9 +45,8 @@ impl Icon {
         Self::Pin,
         Self::Widget,
         Self::Power,
-        Self::Settings,
+        Self::Volume,
         Self::Update,
-        Self::Show,
         Self::Quit,
     ];
 
@@ -62,9 +60,8 @@ impl Icon {
             Self::Pin => tints!("pin"),
             Self::Widget => tints!("widget"),
             Self::Power => tints!("power"),
-            Self::Settings => tints!("settings"),
+            Self::Volume => tints!("volume"),
             Self::Update => tints!("update"),
-            Self::Show => tints!("show"),
             Self::Quit => tints!("quit"),
         }
     }

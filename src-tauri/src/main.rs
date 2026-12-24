@@ -1,31 +1,42 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod art;
 mod audio;
 mod autostart;
 mod awake;
+mod bars;
+mod swell;
 mod lock;
 mod media;
 mod menu_icons;
+mod mixer;
+mod mixer_audio;
+mod mixer_media;
 mod on_top;
 mod overlay;
 mod panel;
 mod player;
+mod quicklook;
 mod screen;
+mod search;
 mod settings;
 mod taskbar;
 mod timer;
 mod tray;
 mod updater;
+mod waves;
 
 use lock::lock;
-use overlay::{NowPlaying, Overlay};
+use overlay::{Action, NowPlaying, Overlay};
 use settings::Settings;
 use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tray::{fill_pins, Header, Pins};
 
 const THEME_CSS: &str = include_str!("../inject/theme.css");
 const SHELL_JS: &str = include_str!("../inject/shell.js");
+/// Puente de medios genérico (`window.__rg`) para cualquier web del reproductor.
+const MEDIA_BRIDGE_JS: &str = include_str!("../inject/media-bridge.js");
 
 /// Color de fondo del tema (--rg-bg). La barra de título se pinta igual.
 const BG: (u8, u8, u8) = (0x0b, 0x0b, 0x0f);
@@ -33,10 +44,16 @@ const BG: (u8, u8, u8) = (0x0b, 0x0b, 0x0f);
 /// Flags de Chromium. Los tres primeros `ms*` son los que Tauri pone por defecto;
 /// el resto apaga servicios que un reproductor no usa. No se desactivan las
 /// actualizaciones de componentes: el DRM (Widevine) llega por ahí.
+///
+/// `msPlayReadyWin10` y `HardwareSecureDecryption` quitan el DRM `PlayReady` por
+/// hardware: con él Windows marca la ventana como contenido protegido y NVIDIA
+/// apaga Instant Replay mientras la app está abierta. Sin `PlayReady`, Apple
+/// Music usa Widevine (software), igual que en Chrome, y la grabación sigue.
 const BROWSER_ARGS: &str = concat!(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
     "msEdgeTranslate,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,",
-    "msEdgeShoppingUI,msEdgeCollections",
+    "msEdgeShoppingUI,msEdgeCollections,",
+    "msPlayReadyWin10,HardwareSecureDecryption",
     " --autoplay-policy=no-user-gesture-required",
     " --renderer-process-limit=2",
     " --disable-domain-reliability",
@@ -58,7 +75,7 @@ fn browser_args() -> String {
 
 /// La página avisa de cada cambio de canción o de play/pausa (ver `shell.js`).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn now_playing(
     app: AppHandle,
     overlay: tauri::State<Overlay>,
@@ -66,6 +83,8 @@ fn now_playing(
     title: String,
     artist: String,
     art: String,
+    pos: Option<f64>,
+    dur: Option<f64>,
 ) {
     #[cfg(debug_assertions)]
     {
@@ -75,7 +94,16 @@ fn now_playing(
         }
     }
     let clip = |s: &str| s.chars().take(300).collect::<String>();
-    let np = NowPlaying { playing, title: clip(&title), artist: clip(&artist), art: clip(&art) };
+    let secs = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+    let np = NowPlaying {
+        playing,
+        title: clip(&title),
+        artist: clip(&artist),
+        art: clip(&art),
+        pos: secs(pos),
+        dur: secs(dur),
+    };
+    mixer_media::page_time(&np.title, np.pos, np.dur);
     app.state::<Header>().set_own(&np);
     player::set_own_playing(playing);
     overlay.now_playing(np);
@@ -137,9 +165,13 @@ fn main() {
     // Solo en desarrollo: MUSICRG_SETTINGS_DEMO=1 abre la ventana de ajustes
     // al arrancar, sin reproductor y conviviendo con la MusicRG instalada.
     let settings_demo = cfg!(debug_assertions) && std::env::var_os("MUSICRG_SETTINGS_DEMO").is_some();
+    // Solo en desarrollo: MUSICRG_SEARCH_DEMO=1 abre el buscador al arrancar,
+    // sin reproductor y conviviendo con la MusicRG instalada.
+    let search_demo = cfg!(debug_assertions) && std::env::var_os("MUSICRG_SEARCH_DEMO").is_some();
+    let settings_demo = settings_demo || search_demo;
     let mut builder = tauri::Builder::default();
     if !osd_demo && !settings_demo {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)));
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| tray::open_settings(app)));
     }
     let result = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -148,13 +180,32 @@ fn main() {
             let config_dir = app.path().config_dir().ok();
             let prefs = config_dir.as_deref().map_or_else(Settings::default, settings::load);
             let handle = app.handle().clone();
-            let overlay = Overlay::spawn(prefs.widget, prefs.caps, prefs.others, move || show(&handle));
+            let overlay = Overlay::spawn(prefs.widget, prefs.caps, prefs.others, move |action| match action {
+                // Pulsar el widget abre el mezclador, con lo que suena arriba.
+                Action::Open => tray::open_mixer(&handle),
+                Action::Style(style) => tray::set_style(&handle, style),
+                Action::Toggle | Action::Next => {
+                    let cmd = match action {
+                        Action::Next => "next",
+                        _ => "toggle",
+                    };
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.eval(format!("window.__rg&&window.__rg.cmd('{cmd}')"));
+                    }
+                }
+            });
             overlay.set_flat(prefs.flat);
+            overlay.set_style(prefs.style);
             app.manage(overlay);
             awake::set(prefs.keep_awake);
+            // Qué apps suenan, para apartar del mezclador las que llevan rato calladas.
+            mixer_audio::watch();
             on_top::init(prefs.on_top);
             screen::set(prefs.screen_care, settings::screen_off_minutes());
             taskbar::set(prefs.taskbar);
+            quicklook::explorer::set_enabled(prefs.quicklook_explorer);
+            ai::set_enabled(prefs.ai);
+            search::set_skip(prefs.search_skip);
             timer::set_mode(prefs.timer);
             // Los ajustes vigentes existen antes que el reproductor (que lee
             // de ellos qué web abrir) y que el menú.
@@ -165,36 +216,29 @@ fn main() {
             app.manage(Header::new(prefs.others));
             // Lo que suena en otras apps (navegador, Spotify...) para el widget
             // y para la cabecera del menú.
-            let handle = app.handle().clone();
-            media::spawn(move |np, own| {
-                if media::OWN_FROM_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
-                    player::set_ext_playing(np.playing);
-                    handle.state::<Header>().set_ext(&np);
-                    overlay::external(np);
-                    return;
+            // Cómo hablar con la página del reproductor (puente de medios).
+            let page = app.handle().clone();
+            media::set_page(move |js| {
+                if let Some(w) = page.get_webview_window("main") {
+                    let _ = w.eval(js);
                 }
-                // Spotify, YouTube Music...: la página no cuenta nada; su
-                // sesión multimedia hace de "lo que suena en MusicRG".
-                let (mine, other) = if own { (np, NowPlaying::default()) } else { (NowPlaying::default(), np) };
-                player::set_own_playing(mine.playing);
-                player::set_ext_playing(other.playing);
-                let header = handle.state::<Header>();
-                header.set_own(&mine);
-                header.set_ext(&other);
-                handle.state::<Overlay>().now_playing(mine);
-                overlay::external(other);
             });
+            spawn_media(app.handle().clone());
+            // Buscador global: Ctrl+Espacio (índice en segundo plano).
+            if search_demo || (!osd_demo && !settings_demo) {
+                search::spawn();
+            }
             #[cfg(debug_assertions)]
             dev_demos(app.handle(), osd_demo);
 
             // Arrancada por Windows al iniciar sesión: solo widget, aviso de
-            // Bloq Mayús y bandeja. El reproductor (WebView2, cientos de MB) no
-            // se crea hasta que se pide.
-            if !autostart::launched_at_login() && !settings_demo {
-                open_player(app.handle(), true);
-            }
+            // Bloq Mayús y bandeja. Abierta a mano, RG Tools. El reproductor
+            // (WebView2, cientos de MB) no se crea hasta que se pide.
             tray::build(app, prefs, config_dir.as_deref())?;
-            if settings_demo {
+            if !autostart::launched_at_login() && !settings_demo && !osd_demo {
+                tray::open_settings(app.handle());
+            }
+            if settings_demo && !search_demo {
                 tray::open_settings(app.handle());
                 // Y con MUSICRG_PLAYER_DEMO=1, el reproductor escondido (para
                 // probar "Free memory when idle" con MUSICRG_IDLE_SECS).
@@ -238,6 +282,29 @@ fn main() {
     }
 }
 
+/// Lo que suena en otras apps (navegador, Spotify...) para el widget y para la
+/// cabecera del menú.
+fn spawn_media(handle: AppHandle) {
+    media::spawn(move |np, own| {
+        if media::OWN_FROM_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
+            player::set_ext_playing(np.playing);
+            handle.state::<Header>().set_ext(&np);
+            overlay::external(np);
+            return;
+        }
+        // Spotify, YouTube Music...: la página no cuenta nada; su
+        // sesión multimedia hace de "lo que suena en MusicRG".
+        let (mine, other) = if own { (np, NowPlaying::default()) } else { (NowPlaying::default(), np) };
+        player::set_own_playing(mine.playing);
+        player::set_ext_playing(other.playing);
+        let header = handle.state::<Header>();
+        header.set_own(&mine);
+        header.set_ext(&other);
+        handle.state::<Overlay>().now_playing(mine);
+        overlay::external(other);
+    });
+}
+
 /// Solo en desarrollo: `MUSICRG_DEMO=1` finge una canción sonando para probar
 /// el widget sin tocar el reproductor; `MUSICRG_OSD_DEMO=1` alterna el aviso.
 #[cfg(debug_assertions)]
@@ -245,9 +312,11 @@ fn dev_demos(app: &AppHandle, osd_demo: bool) {
     if std::env::var_os("MUSICRG_DEMO").is_some() {
         app.state::<Overlay>().now_playing(NowPlaying {
             playing: true,
-            title: "Dark Dream (MusicRG demo)".into(),
+            title: "Dark Dream (RG Tools demo)".into(),
             artist: "Test artist".into(),
             art: std::env::var("MUSICRG_DEMO_ART").unwrap_or_default(),
+            pos: 60.0,
+            dur: 200.0,
         });
     }
     if osd_demo {
@@ -303,28 +372,42 @@ fn open_player(app: &AppHandle, visible: bool) {
 }
 
 fn build_player(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // El tema con el acento elegido; el theme.css del usuario va después y manda.
+    let accent = settings::css_hex(settings::accent());
+    let theme = THEME_CSS.replace("#ff4d6d", &accent);
     let css = match app.path().config_dir() {
         Ok(dir) => {
             let user = std::fs::read_to_string(dir.join("MusicRG").join("theme.css")).unwrap_or_default();
-            format!("{THEME_CSS}\n{user}")
+            format!("{theme}\n{user}")
         }
-        Err(_) => THEME_CSS.to_string(),
+        Err(_) => theme,
     };
     // Reproductor apagado (Off): ni ventana ni procesos de WebView2.
     let Some(url) = player::url(app) else { return Ok(()) };
-    let apple = player::is_apple(&url);
+    let scripts = player::scripts(&url);
+    let apple = scripts.shell;
     media::OWN_FROM_PAGE.store(apple, std::sync::atomic::Ordering::Relaxed);
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?));
+    // El puente de medios va en todas las webs: da `window.__rg` (play/pausa,
+    // siguiente, seek) sin acceso a los comandos de la app.
+    let mut script = if scripts.bridge { MEDIA_BRIDGE_JS.to_string() } else { String::new() };
     if apple {
         // Sin barra de título: la página ocupa toda la ventana y shell.js
         // pone los botones de minimizar / maximizar / cerrar.
-        let script = SHELL_JS.replace("__RG_CSS__", &serde_json::to_string(&css)?);
-        builder = builder.decorations(false).initialization_script(&script);
+        let style = format!("\"{}\"", tray::current(app).style.key());
+        script.push('\n');
+        script.push_str(
+            &SHELL_JS
+                .replace("__RG_CSS__", &serde_json::to_string(&css)?)
+                .replace("__RG_DYNAMIC__", &style)
+                .replace("__RG_ACCENT__", &format!("\"{accent}\"")),
+        );
+        builder = builder.decorations(false);
     }
-    // Otro servicio: su web tal cual, con la barra de título de Windows y
-    // sin ningún script nuestro (ni acceso a los comandos de la app).
+    // Otro servicio: su web tal cual, con la barra de título de Windows.
+    builder = builder.initialization_script(&script);
     let win = builder
-        .title("MusicRG")
+        .title("RG Tools")
         .visible(visible)
         .inner_size(1180.0, 760.0)
         .min_inner_size(420.0, 320.0)

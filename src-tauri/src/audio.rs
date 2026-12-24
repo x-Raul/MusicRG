@@ -57,6 +57,10 @@ pub enum Source {
     MusicRG,
     /// Todo lo demás que suena en el PC (otra app reproduciendo).
     Others,
+    /// Solo el proceso con este PID (y sus hijos): una fila del mezclador.
+    App(u32),
+    /// Todo lo que sale por la salida por defecto.
+    Output,
 }
 
 /// Un hilo de captura en marcha.
@@ -103,6 +107,11 @@ impl Capture {
         }
     }
 
+    /// El hilo se acabó sin que nadie lo parara: no se pudo capturar.
+    pub fn failed(&self) -> bool {
+        lock(&self.current).as_ref().is_some_and(|r| r.run.load(Ordering::SeqCst) && r.thread.is_finished())
+    }
+
     pub fn stop(&self) {
         if let Some(r) = lock(&self.current).as_ref() {
             r.run.store(false, Ordering::SeqCst);
@@ -119,7 +128,7 @@ fn log(_: &str) {}
 
 /// Cómo viene cada muestra en el búfer de WASAPI (siempre little-endian).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sample {
+pub(crate) enum Sample {
     F32,
     I16,
     I24,
@@ -128,7 +137,7 @@ enum Sample {
 
 impl Sample {
     /// Bytes que ocupa una muestra.
-    fn size(self) -> usize {
+    pub(crate) fn size(self) -> usize {
         match self {
             Self::I16 => 2,
             Self::I24 => 3,
@@ -138,7 +147,7 @@ impl Sample {
 
     /// Lee una muestra de `b` (exactamente `size()` bytes) a -1.0..1.0.
     /// Se lee byte a byte: el búfer no tiene por qué estar alineado.
-    fn read(self, b: &[u8]) -> f32 {
+    pub(crate) fn read(self, b: &[u8]) -> f32 {
         match (self, b) {
             (Self::F32, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
             (Self::I16, &[a, b]) => f32::from(i16::from_le_bytes([a, b])) / 32_768.0,
@@ -150,7 +159,7 @@ impl Sample {
 
     /// Del formato de mezcla de Windows. `sub` es el primer campo del GUID
     /// `SubFormat` cuando el formato es `WAVE_FORMAT_EXTENSIBLE`.
-    fn from_wave(tag: u16, bits: u16, sub: Option<u32>) -> Option<Self> {
+    pub(crate) fn from_wave(tag: u16, bits: u16, sub: Option<u32>) -> Option<Self> {
         const PCM: u16 = 1;
         const FLOAT: u16 = 3;
         let float = match (tag, sub) {
@@ -169,7 +178,7 @@ impl Sample {
 }
 
 /// `WAVE_FORMAT_EXTENSIBLE`: el tipo real va en `SubFormat`.
-const EXTENSIBLE: u16 = 0xFFFE;
+pub(crate) const EXTENSIBLE: u16 = 0xFFFE;
 
 struct Format {
     channels: usize,
@@ -206,9 +215,12 @@ unsafe fn capture(levels: &Levels, run: &AtomicBool, source: Source) -> windows:
     CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     let out = (|| {
         let event = Event::new()?;
-        let (client, fmt) = match process_loopback(event.0, source) {
+        let own = if source == Source::Output { endpoint_loopback() } else { process_loopback(event.0, source) };
+        let (client, fmt) = match own {
+            // Una app sola o la salida: sin plan B, que sería oír a otros.
+            Err(e) if matches!(source, Source::App(_) | Source::Output) => return Err(e),
             Ok(v) => {
-                log(&format!("audio: process loopback ({source:?})"));
+                log(&format!("audio: loopback ({source:?})"));
                 v
             }
             Err(e) => {
@@ -319,15 +331,16 @@ fn target_pid() -> u32 {
 /// # Safety
 /// COM tiene que estar iniciado en el hilo que llama.
 unsafe fn process_loopback(event: HANDLE, source: Source) -> windows::core::Result<(IAudioClient, Format)> {
-    let mode = match source {
-        Source::MusicRG => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-        Source::Others => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    let (pid, mode) = match source {
+        Source::App(pid) => (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+        Source::MusicRG => (target_pid(), PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+        Source::Others | Source::Output => (target_pid(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
     };
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: target_pid(),
+                TargetProcessId: pid,
                 ProcessLoopbackMode: mode,
             },
         },
