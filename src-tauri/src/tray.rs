@@ -362,7 +362,6 @@ fn apply_settings(app: &AppHandle, prefs: Settings) {
     taskbar::set(prefs.taskbar);
     on_top::set(app, prefs.on_top);
     timer::set_mode(prefs.timer);
-    player::set_enabled(prefs.free_idle);
     crate::quicklook::explorer::set_enabled(prefs.quicklook_explorer);
     crate::ai::set_enabled(prefs.ai);
     crate::search::set_skip(prefs.search_skip);
@@ -409,7 +408,6 @@ fn set_key(s: &mut Settings, key: Key, on: bool) {
         Key::Flat => s.flat = on,
         Key::Caps => s.caps = on,
         Key::KeepAwake => s.keep_awake = on,
-        Key::FreeIdle => s.free_idle = on,
         Key::QuickLook => s.quicklook_explorer = on,
         Key::Ai => s.ai = on,
         Key::Autostart | Key::Global => {}
@@ -431,6 +429,7 @@ pub fn open_settings(app: &AppHandle) {
                 custom_url,
                 screen_minutes: settings::screen_off_minutes(),
                 search_minutes: settings::search_awake_minutes(),
+                free_minutes: settings::free_after_minutes(),
             }
         }),
         write: Box::new(move |change| {
@@ -472,6 +471,10 @@ pub fn open_settings(app: &AppHandle) {
                 Change::SearchAwake(minutes) => {
                     settings::set_search_awake_minutes(state.dir.as_deref(), minutes);
                     crate::search::awake_changed();
+                }
+                Change::FreeIdle(minutes) => {
+                    settings::set_free_after_minutes(state.dir.as_deref(), minutes);
+                    player::minutes_changed();
                 }
                 Change::ScreenCare(on, minutes) => {
                     settings::set_screen_off_minutes(state.dir.as_deref(), minutes);

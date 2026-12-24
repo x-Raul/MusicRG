@@ -44,7 +44,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::settings::{self, accent, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle, SCREEN_MINUTES, SEARCH_MINUTES};
+use crate::settings::{self, accent, Accent, Player, Settings, TaskbarStyle, TimerMode, WidgetStyle, FREE_OPTIONS, SCREEN_MINUTES, SEARCH_MINUTES};
 use crate::timer::{self, Global, Res};
 
 /// Lo que se puede cambiar desde la ventana.
@@ -57,7 +57,6 @@ pub enum Key {
     KeepAwake,
     Autostart,
     /// Descargar el reproductor cuando no se usa.
-    FreeIdle,
     /// Espacio en el Explorador abre Quick Look.
     QuickLook,
     /// Modo global del timer (registro, con UAC). Lo gestiona la ventana.
@@ -76,6 +75,8 @@ pub enum Change {
     CustomUrl(String),
     /// "Screen care": encendido y minutos sin actividad.
     ScreenCare(bool, u32),
+    /// "Free memory when idle" (como en `FREE_OPTIONS`).
+    FreeIdle(Option<u32>),
     Taskbar(TaskbarStyle),
     /// Estilo del widget y de la barra del reproductor.
     Style(WidgetStyle),
@@ -97,6 +98,8 @@ pub struct Values {
     pub screen_minutes: u32,
     /// Minutos que el buscador sigue listo tras cerrarlo.
     pub search_minutes: u32,
+    /// "Free memory when idle" (como en `FREE_OPTIONS`).
+    pub free_minutes: Option<u32>,
 }
 
 /// Cómo habla la ventana con el resto de la app. Se llaman en el hilo de la
@@ -430,9 +433,20 @@ enum Pick {
     Style,
     /// Color de acento: muestras de color en vez de rótulos.
     Accent,
+    /// "Free memory when idle": apagado, al cerrar o minutos.
+    FreeIdle,
 }
 
-const PICKS: [Pick; 7] = [Pick::Timer, Pick::Awake, Pick::Player, Pick::Screen, Pick::Taskbar, Pick::Style, Pick::Accent];
+const PICKS: [Pick; 8] = [
+    Pick::Timer,
+    Pick::Awake,
+    Pick::Player,
+    Pick::Screen,
+    Pick::Taskbar,
+    Pick::Style,
+    Pick::Accent,
+    Pick::FreeIdle,
+];
 
 impl Pick {
     fn labels(self) -> &'static [&'static str] {
@@ -444,6 +458,7 @@ impl Pick {
             Self::Style => &["Classic", "Dynamic", "Pro"],
             // Los de `SEARCH_MINUTES`.
             Self::Awake => &["1 min", "5 min", "10 min", "15 min", "30 min", "60 min"],
+            Self::FreeIdle => &["Off", "Instant", "5 min", "10 min", "15 min", "30 min", "60 min"],
             // En el orden de `Accent::ALL`.
             Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows"],
         }
@@ -459,7 +474,7 @@ const ITEMS: &[Item] = &[
     Item::Page(Tab::Music),
     Item::Choice(Pick::Player, "Music service", IC_MUSIC),
     Item::UrlField,
-    Item::Toggle(Key::FreeIdle, "Free memory when idle", IC_MEMORY),
+    Item::Choice(Pick::FreeIdle, "Free memory when idle", IC_MEMORY),
     Item::Page(Tab::Widget),
     Item::Toggle(Key::Widget, "Taskbar widget", IC_WIDGET),
     Item::Choice(Pick::Style, "Widget style", IC_MUSIC),
@@ -481,7 +496,7 @@ const ITEMS: &[Item] = &[
 ];
 
 /// Cuántos interruptores hay (para las animaciones).
-const TOGGLES: usize = 10;
+const TOGGLES: usize = 9;
 
 /// Qué se está viendo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -599,7 +614,6 @@ fn subtitle(key: Key, ui: &Ui) -> String {
         Key::KeepAwake if ui.vals.prefs.screen_care => "No sleep; Screen care still turns the screen off".into(),
         Key::KeepAwake => "No sleep, the screen stays on".into(),
         Key::Autostart => "Only the widget and tray at sign-in".into(),
-        Key::FreeIdle => "Unload the player after 30 min closed and silent".into(),
         Key::QuickLook => "Space previews the selected file, like on a Mac".into(),
         Key::Ai => "Search by meaning with your local model (ai.json)".into(),
         Key::Global => {
@@ -1084,7 +1098,6 @@ impl Ui {
             Key::Caps => p.caps,
             Key::KeepAwake => p.keep_awake,
             Key::Autostart => self.vals.autostart,
-            Key::FreeIdle => p.free_idle,
             Key::QuickLook => p.quicklook_explorer,
             Key::Ai => p.ai,
             Key::Global => self.global.wanted(),
@@ -1100,7 +1113,6 @@ impl Ui {
             Key::Caps => p.caps = on,
             Key::KeepAwake => p.keep_awake = on,
             Key::Autostart => self.vals.autostart = on,
-            Key::FreeIdle => p.free_idle = on,
             Key::QuickLook => p.quicklook_explorer = on,
             Key::Ai => p.ai = on,
             Key::Global => {}
@@ -1219,6 +1231,7 @@ impl Ui {
             Pick::Screen => settings::nearest_screen_minutes(self.vals.screen_minutes) + 1,
             Pick::Taskbar => TaskbarStyle::ALL.iter().position(|t| *t == self.vals.prefs.taskbar).unwrap_or(0),
             Pick::Awake => settings::nearest_search_minutes(self.vals.search_minutes),
+            Pick::FreeIdle => settings::nearest_free_option(self.vals.free_minutes),
             Pick::Style => WidgetStyle::ALL.iter().position(|w| *w == self.vals.prefs.style).unwrap_or(0),
             Pick::Accent => Accent::ALL.iter().position(|a| *a == self.vals.prefs.accent).unwrap_or(0),
         }
@@ -1276,6 +1289,10 @@ impl Ui {
             Pick::Awake => {
                 self.vals.search_minutes = SEARCH_MINUTES[i];
                 (self.hooks.write)(Change::SearchAwake(SEARCH_MINUTES[i]));
+            }
+            Pick::FreeIdle => {
+                self.vals.free_minutes = FREE_OPTIONS[i];
+                (self.hooks.write)(Change::FreeIdle(FREE_OPTIONS[i]));
             }
             Pick::Accent => {
                 let accent = Accent::ALL[i];
@@ -1437,7 +1454,7 @@ impl Ui {
     fn choice_lit(&self, pick: Pick) -> f32 {
         let cur = self.choice(pick);
         let on = match pick {
-            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Style => cur != 0,
+            Pick::Timer | Pick::Screen | Pick::Taskbar | Pick::Style | Pick::FreeIdle => cur != 0,
             Pick::Player => cur != Player::ALL.len() - 1,
             // No tiene "Off": siempre hay un acento.
             Pick::Accent | Pick::Awake => true,
@@ -2330,6 +2347,11 @@ impl Ui {
             (Pick::Taskbar, 1) => "No background behind the icons; no CPU used".into(),
             (Pick::Taskbar, _) => "Frosted glass: what's behind, blurred; no CPU used".into(),
             (Pick::Awake, _) => format!("Stays in memory {} min after you close it", self.vals.search_minutes),
+            (Pick::FreeIdle, 0) => "The player stays in memory when you close it".into(),
+            (Pick::FreeIdle, 1) => "Closing the player stops the music and frees it".into(),
+            (Pick::FreeIdle, _) => {
+                format!("Unload the player after {} min closed and silent", self.vals.free_minutes.unwrap_or(0))
+            }
             (Pick::Style, 0) => "Audio bars in the accent color".into(),
             (Pick::Style, 1) => "Cover colors and five waves; Ctrl + wheel on the widget".into(),
             (Pick::Accent, i) if Accent::ALL.get(i) == Some(&Accent::Windows) => {

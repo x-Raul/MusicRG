@@ -244,8 +244,6 @@ pub struct Settings {
     /// Fondo de la barra de tareas de Windows.
     pub taskbar: TaskbarStyle,
     pub timer: TimerMode,
-    /// Con el reproductor cerrado y nada sonando un rato, se descarga entero.
-    pub free_idle: bool,
     pub player: Player,
     /// Espacio en el Explorador abre Quick Look.
     pub quicklook_explorer: bool,
@@ -270,7 +268,6 @@ impl Default for Settings {
             on_top: false,
             taskbar: TaskbarStyle::Off,
             timer: TimerMode::Off,
-            free_idle: true,
             player: Player::AppleMusic,
             quicklook_explorer: true,
             ai: true,
@@ -291,6 +288,8 @@ static OFFSET: OnceLock<Option<f32>> = OnceLock::new();
 static SCREEN_OFF: AtomicU32 = AtomicU32::new(SCREEN_OFF_DEFAULT);
 /// Minutos del buscador; 0 = sin elegir.
 static SEARCH_AWAKE: AtomicU32 = AtomicU32::new(0);
+/// Minutos de "Free memory when idle" (`FREE_NEVER`: apagado).
+static FREE_AFTER: AtomicU32 = AtomicU32::new(FREE_AFTER_DEFAULT);
 
 /// Minutos que se ofrecen para "Screen care" (en la ventana y en la bandeja).
 pub const SCREEN_MINUTES: [u32; 5] = [5, 10, 15, 30, 60];
@@ -340,6 +339,54 @@ fn search_minutes_from_json(v: &Value) -> Option<u32> {
     v["search_awake_minutes"].as_u64().map(|m| m.clamp(1, 240) as u32)
 }
 
+/// Minutos cerrado y en silencio antes de descargar el reproductor, si no se
+/// cambian.
+const FREE_AFTER_DEFAULT: u32 = 30;
+
+/// "Off" de "Free memory when idle" en `FREE_AFTER`.
+const FREE_NEVER: u32 = u32::MAX;
+
+/// Lo que ofrece "Free memory when idle": `None` = "Off" (no se descarga
+/// nunca); 0 = "Instant" (al cerrar la ventana, aunque esté sonando); el
+/// resto, minutos cerrado y en silencio.
+pub const FREE_OPTIONS: [Option<u32>; 7] = [None, Some(0), Some(5), Some(10), Some(15), Some(30), Some(60)];
+
+/// Posición en `FREE_OPTIONS` de lo más cercano a `m`.
+pub fn nearest_free_option(m: Option<u32>) -> usize {
+    let far = |o: Option<u32>| o.zip(m).map_or(u32::MAX, |(o, m)| o.abs_diff(m));
+    if m.is_none() {
+        return 0;
+    }
+    (1..FREE_OPTIONS.len()).min_by_key(|&i| far(FREE_OPTIONS[i])).unwrap_or(0)
+}
+
+/// Lo elegido en "Free memory when idle" (como en `FREE_OPTIONS`).
+pub fn free_after_minutes() -> Option<u32> {
+    Some(FREE_AFTER.load(Ordering::Relaxed)).filter(|m| *m != FREE_NEVER)
+}
+
+/// Lo cambia (hasta 240 minutos) y lo guarda: `free_memory_when_idle` dice si
+/// está encendido y `free_memory_minutes`, los minutos.
+pub fn set_free_after_minutes(dir: Option<&std::path::Path>, minutes: Option<u32>) {
+    let minutes = minutes.map(|m| m.min(240));
+    FREE_AFTER.store(minutes.unwrap_or(FREE_NEVER), Ordering::Relaxed);
+    if let Some(dir) = dir {
+        update(dir, |v| {
+            v["free_memory_when_idle"] = json!(minutes.is_some());
+            if let Some(m) = minutes {
+                v["free_memory_minutes"] = json!(m);
+            }
+        });
+    }
+}
+
+fn free_minutes_from_json(v: &Value) -> Option<u32> {
+    if v["free_memory_when_idle"].as_bool() == Some(false) {
+        return None;
+    }
+    Some(v["free_memory_minutes"].as_u64().map_or(FREE_AFTER_DEFAULT, |m| m.min(240) as u32))
+}
+
 /// Minutos sin actividad antes de apagar la pantalla, si no se cambian.
 pub const SCREEN_OFF_DEFAULT: u32 = 10;
 
@@ -379,6 +426,7 @@ pub fn load(dir: &std::path::Path) -> Settings {
     let _ = OFFSET.set(v["widget_offset"].as_f64().map(|f| f as f32));
     SCREEN_OFF.store(minutes_from_json(&v), Ordering::Relaxed);
     SEARCH_AWAKE.store(search_minutes_from_json(&v).unwrap_or(0), Ordering::Relaxed);
+    FREE_AFTER.store(free_minutes_from_json(&v).unwrap_or(FREE_NEVER), Ordering::Relaxed);
     let s = from_json(&v);
     FLAT.store(s.flat, Ordering::Relaxed);
     s.style.activate();
@@ -427,7 +475,6 @@ fn from_json(v: &Value) -> Settings {
         on_top: flag("always_on_top", d.on_top),
         taskbar,
         timer,
-        free_idle: flag("free_memory_when_idle", d.free_idle),
         player,
         quicklook_explorer: flag("quicklook_explorer", d.quicklook_explorer),
         ai: flag("ai_search", d.ai),
@@ -462,7 +509,6 @@ pub fn save(dir: &std::path::Path, s: Settings) {
         v["always_on_top"] = json!(s.on_top);
         v["taskbar_style"] = json!(s.taskbar.key());
         v["timer_mode"] = json!(s.timer.key());
-        v["free_memory_when_idle"] = json!(s.free_idle);
         v["player"] = json!(s.player.key());
         v["quicklook_explorer"] = json!(s.quicklook_explorer);
         v["ai_search"] = json!(s.ai);
@@ -549,11 +595,11 @@ mod tests {
             "widget": false, "caps_lock_toast": false, "other_apps": false,
             "flat_bars": true, "dynamic_style": false, "keep_awake": true, "screen_care": true,
             "always_on_top": true, "taskbar_style": "blur", "timer_mode": "auto",
-            "free_memory_when_idle": false, "player": "off",
+            "player": "off",
         });
         let s = from_json(&v);
         assert!(
-            !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top && !s.free_idle
+            !s.widget && !s.caps && !s.others && s.flat && s.keep_awake && s.screen_care && s.on_top
         );
         assert_eq!(s.style, WidgetStyle::Classic);
         assert_eq!(s.taskbar, TaskbarStyle::Blur);
@@ -611,6 +657,21 @@ mod tests {
         assert_eq!(read(json!({ "search_awake_minutes": 9999 })), Some(240));
         assert_eq!(super::nearest_search_minutes(1), 0);
         assert_eq!(super::nearest_search_minutes(240), 5);
+    }
+
+    #[test]
+    fn free_memory_can_be_off_instant_or_minutes() {
+        let read = |v| super::free_minutes_from_json(&v);
+        assert_eq!(read(json!({})), Some(30));
+        assert_eq!(read(json!({ "free_memory_when_idle": true })), Some(30));
+        assert_eq!(read(json!({ "free_memory_when_idle": false })), None);
+        assert_eq!(read(json!({ "free_memory_when_idle": false, "free_memory_minutes": 5 })), None);
+        assert_eq!(read(json!({ "free_memory_minutes": 0 })), Some(0));
+        assert_eq!(read(json!({ "free_memory_minutes": 9999 })), Some(240));
+        for (i, o) in super::FREE_OPTIONS.into_iter().enumerate() {
+            assert_eq!(super::nearest_free_option(o), i);
+        }
+        assert_eq!(super::nearest_free_option(Some(240)), 6);
     }
 
     #[test]

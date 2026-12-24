@@ -2,9 +2,10 @@
 //! - Qué web abre: Apple Music (por defecto), Spotify, `YouTube Music`, una
 //!   dirección propia o ninguna (Off: sin procesos de WebView2).
 //! - "Free memory when idle": con la ventana cerrada y nada sonando durante
-//!   `IDLE_AFTER`, se destruye entero (WebView2 suelta sus procesos, unos
+//!   los minutos elegidos, se destruye entero (WebView2 suelta sus procesos, unos
 //!   100 MB) y MusicRG vuelve a ocupar lo mismo que al arrancar con Windows.
-//!   Se vuelve a crear al abrirlo desde la bandeja.
+//!   Se vuelve a crear al abrirlo desde la bandeja. Con "Instant" (0 minutos)
+//!   se destruye al cerrar la ventana, aunque esté sonando; con "Off", nunca.
 //!
 //! Un solo hilo (`rg-idle`) espera la cuenta atrás con una `Condvar`: sin
 //! sondeo, y dormido del todo mientras no hay cuenta atrás.
@@ -16,10 +17,8 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 use crate::lock::lock;
+use crate::overlay::NowPlaying;
 use crate::settings::{self, Player};
-
-/// Cuánto espera cerrado y en silencio antes de descargar el reproductor.
-const IDLE_AFTER: Duration = Duration::from_mins(30);
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
@@ -27,7 +26,8 @@ struct Idle {
     hidden: bool,
     own_playing: bool,
     ext_playing: bool,
-    enabled: bool,
+    /// Desde cuándo está cerrado y en silencio.
+    since: Option<Instant>,
     /// Cuándo se descarga, si se cumplen las condiciones.
     deadline: Option<Instant>,
 }
@@ -41,24 +41,27 @@ struct Watch {
 static WATCH: OnceLock<Watch> = OnceLock::new();
 
 /// Arranca la vigilancia (una vez, en el `setup`).
-pub fn init(app: &AppHandle, enabled: bool) {
-    let watch =
-        Watch { state: Mutex::new(Idle { enabled, ..Idle::default() }), wake: Condvar::new(), app: app.clone() };
+pub fn init(app: &AppHandle) {
+    let watch = Watch { state: Mutex::new(Idle::default()), wake: Condvar::new(), app: app.clone() };
     if WATCH.set(watch).is_ok() {
         let _ = std::thread::Builder::new().name("rg-idle".into()).spawn(idle_loop);
     }
+}
+
+/// ¿Corre la cuenta atrás? Con "Off" (`None`), nunca; con "Instant" (cero)
+/// basta con que esté cerrado.
+fn counts(st: &Idle, after: Option<Duration>) -> bool {
+    after.is_some_and(|d| st.hidden && (d.is_zero() || (!st.own_playing && !st.ext_playing)))
 }
 
 fn update(f: impl FnOnce(&mut Idle)) {
     let Some(w) = WATCH.get() else { return };
     let mut st = lock(&w.state);
     f(&mut st);
-    let idle = st.enabled && st.hidden && !st.own_playing && !st.ext_playing;
-    st.deadline = match (idle, st.deadline) {
-        (true, Some(d)) => Some(d), // la cuenta atrás sigue
-        (true, None) => Some(Instant::now() + idle_after()),
-        (false, _) => None,
-    };
+    let idle = counts(&st, idle_after());
+    // La cuenta atrás sigue desde que empezó, aunque cambien los minutos.
+    st.since = idle.then(|| st.since.unwrap_or_else(Instant::now));
+    st.deadline = st.since.zip(idle_after()).map(|(t, d)| t + d);
     w.wake.notify_one();
 }
 
@@ -78,19 +81,26 @@ pub fn set_ext_playing(playing: bool) {
     update(|s| s.ext_playing = playing);
 }
 
-pub fn set_enabled(on: bool) {
-    update(|s| s.enabled = on);
+/// Cambiaron los minutos: se rehace la cuenta atrás.
+pub fn minutes_changed() {
+    update(|_| {});
 }
 
 #[cfg(debug_assertions)]
-fn idle_after() -> Duration {
+fn idle_after() -> Option<Duration> {
     // Solo en desarrollo: MUSICRG_IDLE_SECS=10 para probarlo sin esperar.
-    std::env::var("MUSICRG_IDLE_SECS").ok().and_then(|s| s.parse().ok()).map_or(IDLE_AFTER, Duration::from_secs)
+    std::env::var("MUSICRG_IDLE_SECS").ok().and_then(|s| s.parse().ok()).map_or_else(chosen, |s| Some(Duration::from_secs(s)))
 }
 
 #[cfg(not(debug_assertions))]
-fn idle_after() -> Duration {
-    IDLE_AFTER
+fn idle_after() -> Option<Duration> {
+    chosen()
+}
+
+/// Cuánto espera cerrado y en silencio antes de descargar el reproductor;
+/// `None`: no se descarga.
+fn chosen() -> Option<Duration> {
+    settings::free_after_minutes().map(|m| Duration::from_secs(u64::from(m) * 60))
 }
 
 fn idle_loop() {
@@ -103,6 +113,7 @@ fn idle_loop() {
                 let now = Instant::now();
                 if now >= d {
                     st.deadline = None;
+                    st.since = None;
                     let app = w.app.clone();
                     let _ = w.app.run_on_main_thread(move || unload(&app));
                     st
@@ -124,6 +135,12 @@ fn unload(app: &AppHandle) {
     eprintln!("[musicrg] player: unloaded after being idle");
     forget(app);
     let _ = win.destroy();
+    if idle_after().is_some_and(|d| d.is_zero()) {
+        // Pudo cerrarse sonando: la página ya no avisa de que paró.
+        set_own_playing(false);
+        app.state::<crate::tray::Header>().set_own(&NowPlaying::default());
+        app.state::<crate::overlay::Overlay>().now_playing(NowPlaying::default());
+    }
 }
 
 /// Lo que dependía de la página abierta deja de valer.
@@ -208,7 +225,20 @@ pub fn reload(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_apple, scripts, Scripts};
+    use super::{counts, is_apple, scripts, Idle, Scripts};
+    use std::time::Duration;
+
+    #[test]
+    fn instant_unloads_on_close_even_while_playing() {
+        let st = |hidden, own_playing, ext_playing| Idle { hidden, own_playing, ext_playing, ..Idle::default() };
+        let (instant, minutes) = (Some(Duration::ZERO), Some(Duration::from_secs(300)));
+        assert!(counts(&st(true, true, true), instant));
+        assert!(!counts(&st(false, false, false), instant), "abierto no se toca");
+        assert!(!counts(&st(true, false, false), None), "con Off no se descarga");
+        // Con minutos, solo cerrado y en silencio.
+        assert!(counts(&st(true, false, false), minutes));
+        assert!(!counts(&st(true, true, false), minutes) && !counts(&st(true, false, true), minutes));
+    }
 
     const BRIDGE: &str = include_str!("../inject/media-bridge.js");
     const SHELL: &str = include_str!("../inject/shell.js");

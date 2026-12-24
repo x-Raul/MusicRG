@@ -210,7 +210,7 @@ fn main() {
             // Los ajustes vigentes existen antes que el reproductor (que lee
             // de ellos qué web abrir) y que el menú.
             app.manage(tray::Prefs::new(prefs, config_dir.clone()));
-            player::init(app.handle(), prefs.free_idle);
+            player::init(app.handle());
             // La cabecera del menú existe desde ya: lo que suene antes de que
             // se monte el menú queda guardado y se muestra al montarlo.
             app.manage(Header::new(prefs.others));
@@ -255,7 +255,8 @@ fn main() {
                     on_top::apply(&win);
                 }
             }
-            // Cerrar = esconder en la bandeja; la música sigue. "Quit" está en el menú.
+            // Cerrar = esconder en la bandeja; la música sigue, salvo con "Free
+            // memory when idle" en "Instant" (ver `player`). "Quit" está en el menú.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
