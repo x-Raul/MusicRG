@@ -526,6 +526,7 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
     let prev = icon_item("prev", "Previous", true, Icon::Prev)?;
     let update_item = updater::menu_item(app.handle(), image(Icon::Update, dark))?;
     let quit = icon_item("quit", "Quit", true, Icon::Quit)?;
+    let logs = MenuItem::with_id(app, "logs", "Open logs folder", true, None::<&str>)?;
 
     // Primero la última lista guardada; la página la actualiza al cargar.
     let pins_menu = Submenu::with_id_and_icon(app, "pins", "Pinned", true, Some(image(Icon::Pin, dark)))?;
@@ -585,6 +586,7 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
             &music_item,
             &PredefinedMenuItem::separator(app)?,
             &update_item,
+            &logs,
             &quit,
         ],
     )?;
@@ -618,6 +620,7 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
             }
             "update" => updater::on_click(app),
             "mixer" => open_mixer(app),
+            "logs" => open_logs(),
             "autostart" => {
                 let checks = app.state::<Checks>();
                 autostart::set(checks.autostart.is_checked().unwrap_or(false));
@@ -689,6 +692,18 @@ pub fn build(app: &App, prefs: Settings, config_dir: Option<&Path>) -> Result<()
     tray.build(app)?;
     updater::start(app.handle(), update_item);
     Ok(())
+}
+
+/// Abre en el Explorador la carpeta del registro de errores.
+fn open_logs() {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let Some(dir) = crate::log::dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    // SAFETY: las cadenas viven toda la llamada.
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(dir.as_path()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ mod awake;
 mod bars;
 mod swell;
 mod lock;
+mod log;
 mod media;
 mod menu_icons;
 mod mixer;
@@ -159,6 +160,7 @@ fn main() {
     if timer::helper_main() {
         return;
     }
+    log::init();
     // Solo en desarrollo: MUSICRG_OSD_DEMO=1 alterna el aviso de Bloq Mayús
     // cada pocos segundos y deja convivir con la MusicRG instalada.
     let osd_demo = cfg!(debug_assertions) && std::env::var_os("MUSICRG_OSD_DEMO").is_some();
@@ -277,7 +279,7 @@ fn main() {
             }
         }),
         Err(e) => {
-            eprintln!("[musicrg] failed to start MusicRG: {e}");
+            log::line(&format!("failed to start: {e}"));
             std::process::exit(1);
         }
     }
@@ -365,7 +367,7 @@ fn open_player(app: &AppHandle, visible: bool) {
     std::thread::spawn(move || {
         if app.get_webview_window("main").is_none() {
             if let Err(e) = build_player(&app, visible) {
-                eprintln!("[musicrg] no se pudo abrir el reproductor: {e}");
+                log::line(&format!("player: cannot open: {e}"));
             }
         }
         OPENING.store(false, std::sync::atomic::Ordering::SeqCst);

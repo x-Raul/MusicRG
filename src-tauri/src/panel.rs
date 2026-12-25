@@ -771,13 +771,11 @@ unsafe fn thread_main(hooks: Hooks) {
                 DispatchMessageW(&raw const msg);
             }
         } else {
-            #[cfg(debug_assertions)]
-            eprintln!("[musicrg] settings: Direct2D/DirectWrite setup failed");
+            crate::log::line("settings: Direct2D/DirectWrite setup failed");
             let _ = DestroyWindow(hwnd);
         }
     } else {
-        #[cfg(debug_assertions)]
-        eprintln!("[musicrg] settings: window creation failed");
+        crate::log::line("settings: window creation failed");
     }
     HWND_OPEN.store(0, Ordering::Release);
     // Suelta Direct2D/DirectWrite antes de cerrar COM.

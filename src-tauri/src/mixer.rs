@@ -828,13 +828,11 @@ unsafe fn thread_main(hooks: Hooks, anchor: Option<RECT>) {
                 DispatchMessageW(&raw const msg);
             }
         } else {
-            #[cfg(debug_assertions)]
-            eprintln!("[musicrg] mixer: audio/Direct2D setup failed");
+            crate::log::line("mixer: audio/Direct2D setup failed");
             let _ = DestroyWindow(hwnd);
         }
     } else {
-        #[cfg(debug_assertions)]
-        eprintln!("[musicrg] mixer: window creation failed");
+        crate::log::line("mixer: window creation failed");
     }
     HWND_OPEN.store(0, Ordering::Release);
     *crate::lock::lock(&CLOSED_AT) = Some(Instant::now());

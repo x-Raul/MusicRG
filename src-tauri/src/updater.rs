@@ -85,7 +85,7 @@ async fn check(app: &AppHandle, manual: bool) {
         }
         Ok(None) => set(&state.item, if manual { "Up to date ✓" } else { CHECK_TEXT }, true),
         Err(e) => {
-            eprintln!("[musicrg] update check: {e}");
+            crate::log::line(&format!("update check: {e}"));
             set(&state.item, if manual { "Update check failed – retry" } else { CHECK_TEXT }, true);
         }
     }
@@ -100,7 +100,7 @@ async fn install(app: &AppHandle, update: Update) {
     match update.download_and_install(|_, _| {}, || {}).await {
         Ok(()) => app.restart(),
         Err(e) => {
-            eprintln!("[musicrg] update install: {e}");
+            crate::log::line(&format!("update install: {e}"));
             set(&state.item, &format!("Install update v{} (retry)", update.version), true);
             *lock(&state.pending) = Some(update);
         }

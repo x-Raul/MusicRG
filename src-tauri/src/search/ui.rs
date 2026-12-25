@@ -209,8 +209,7 @@ unsafe fn thread_main(engine: Arc<Engine>) {
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
     let Some(hwnd) = create_window() else { return };
     if RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_NOREPEAT, u32::from(VK_SPACE.0)).is_err() {
-        #[cfg(debug_assertions)]
-        eprintln!("[musicrg] search: Ctrl+Space is taken by another app");
+        crate::log::line("search: Ctrl+Space is taken by another app");
         let _ = DestroyWindow(hwnd);
         return;
     }
