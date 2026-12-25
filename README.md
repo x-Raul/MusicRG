@@ -22,6 +22,7 @@ Además trae un **widget sobre la barra de tareas** con la canción que suena y 
 - [Instalar](#instalar)
 - [Uso](#uso)
 - [Widget de la barra de tareas y aviso de Bloq Mayús](#widget-de-la-barra-de-tareas-y-aviso-de-bloq-mayús)
+- [Buscador, Quick Look e IA local](#buscador-quick-look-e-ia-local)
 - [Actualizaciones](#actualizaciones)
 - [Personalizar el diseño](#personalizar-el-diseño)
 - [Qué hace para gastar poco](#qué-hace-para-gastar-poco)
@@ -171,10 +172,40 @@ Las sesiones de una misma app se agrupan en una fila (Chrome, por ejemplo, abre 
 
 ### Privacidad
 
-- Mientras el widget muestra RG Tools, la captura de audio solo escucha a sus procesos de WebView2 (en Windows 11). Mientras muestra otra app, escucha la salida del PC menos RG Tools. Nunca el micrófono. Se hace en memoria para calcular las barras y no se guarda nada.
+- Mientras el widget muestra RG Tools, la captura de audio solo escucha a sus procesos de WebView2 (en Windows 11). Mientras muestra otra app, escucha la salida del PC menos RG Tools. Las barras nunca usan el micrófono. Se hace en memoria para calcular las barras y no se guarda nada.
 - Lo que suena en otras apps (título, artista, carátula) lo lee de los controles multimedia de Windows, lo mismo que ve el panel del volumen. No sale de tu PC. Con **Show other apps in widget** desactivado no se muestra.
 - Para el aviso de Bloq Mayús, Windows le pasa a RG Tools las pulsaciones de teclado (Raw Input). El código solo mira si la tecla es Bloq Mayús y descarta el resto sin guardarlas.
 - La carátula se descarga solo de servidores de Apple (`*.mzstatic.com`, `*.apple.com`); cualquier otra URL se ignora.
+- **Micrófono:** solo lo usa la búsqueda por voz, mientras mantienes pulsado **Av Pág** con el buscador abierto (15 segundos como mucho). El audio va a `whisper-server`, un proceso en tu propio PC, y no se guarda. Sin `whisper-server` y su modelo instalados, el micrófono no se abre.
+- **Teclado:** con **Quick Look with Space in Explorer** activado (viene así de fábrica), RG Tools pone un hook de teclado de bajo nivel. Solo mira si la tecla es Espacio y si el foco está en el Explorador; no guarda ninguna tecla. Al desactivar la opción, el hook se quita.
+- **Tus archivos:** el buscador guarda en tu PC los nombres de los archivos de tus discos fijos. Con la IA local instalada, lee además el texto de Documentos, Escritorio y Descargas, y las imágenes de esas carpetas y de Imágenes. La IA solo se conecta a servidores de este mismo equipo.
+
+## Buscador, Quick Look e IA local
+
+### Buscador
+
+**Ctrl+Espacio** abre un buscador de archivos, carpetas y programas de todos los discos fijos. Si otra app ya usa ese atajo, el buscador no se activa.
+
+| Tecla | Qué hace |
+| --- | --- |
+| Intro | Abre el resultado |
+| Ctrl+Intro | Lo enseña en su carpeta |
+| Ctrl+Mayús+Intro | Lo abre como administrador |
+| Ctrl+Y, o Espacio al recorrer la lista | Quick Look |
+| Ctrl+C | Copia la ruta |
+| Ctrl+I | Solo imágenes (lo mismo que escribir `img:`; `vid:` para vídeos) |
+| Tab | Preguntar sobre el archivo de texto elegido (con IA local) |
+| Av Pág, mantenida | Buscar por voz (con `whisper-server`) |
+
+En **Settings → Search** se eligen los discos y cuánto tiempo sigue listo tras cerrarlo.
+
+### Quick Look
+
+**Espacio** sobre un archivo del Explorador lo enseña en grande, como en Mac; ← y → pasan al siguiente y Espacio o Esc lo cierran. Se apaga en **Settings → Search → Quick Look with Space in Explorer**.
+
+### IA local
+
+Es opcional y no viene con la app: necesita `llama-server` (llama.cpp) y modelos `.gguf` que instalas tú. Las rutas se ponen en `%APPDATA%\MusicRG\ai.json`; las que trae de fábrica apuntan a `S:\MusicRG-AI`, así que en otro PC hay que cambiarlas y reiniciar RG Tools. Sin los modelos, el buscador funciona igual, solo por nombre. Se apaga en **Settings → Search → Local AI search**.
 
 ## Actualizaciones
 
@@ -236,7 +267,7 @@ El widget y el aviso de Bloq Mayús están hechos para no notarse:
 - **Cero trabajo en pausa.** Con la música parada no hay temporizadores ni captura de audio: el hilo del widget duerme hasta que llega un mensaje.
 - **Solo repinta si algo cambia.** Mientras suena se anima a ~30 fps, pero si las barras no se mueven no se toca un píxel.
 - **Audio barato.** Una FFT de 1024 puntos unas 30 veces por segundo, sin librerías externas. Medido: **0,06 % de CPU** con música sonando y el widget animado.
-- **Bloq Mayús por eventos.** Usa Raw Input en vez de un hook global de teclado, así que no añade latencia al teclado de nadie y no sondea el estado de la tecla.
+- **Bloq Mayús por eventos.** Usa Raw Input en vez de un hook global de teclado, así que no añade latencia al teclado de nadie y no sondea el estado de la tecla. (Quick Look en el Explorador sí necesita un hook; ver [Privacidad](#privacidad).)
 - **Play/pausa por eventos** de la propia página (`play`/`pause` del elemento de audio y cambios de la Media Session), sin sondeo.
 
 Lo que **no** se desactiva a propósito: las actualizaciones de componentes de Chromium. Por ahí llega Widevine (el DRM), y sin él Apple Music no reproduce nada.
@@ -278,7 +309,7 @@ Paso a paso:
 4. **Tema.** `shell.js` aplica el CSS con `new CSSStyleSheet()` + `document.adoptedStyleSheets`. Así no lo bloquea la Content Security Policy de Apple y no añade nodos al DOM.
 5. **Bandeja.** Las opciones de reproducción del menú ejecutan `window.__rg.cmd(...)` en la página, que llama a la API oficial de **MusicKit JS** que ya usa la web (`play`, `pause`, `skipToNextItem`, `skipToPreviousItem`).
 6. **Cerrar / mostrar.** Cerrar se intercepta (`prevent_close`), la ventana se oculta y WebView2 pasa a memoria baja. Al mostrarla vuelve a memoria normal y recupera el foco.
-7. **Sonando ahora.** `shell.js` escucha los eventos `playing`/`pause`/`ended` de los elementos de audio de la página (Apple Music usa más de uno, así que suena si *cualquiera* suena) y los cambios de `navigator.mediaSession.metadata`. Cuando algo cambia, llama al comando `now_playing` por la IPC de Tauri. Una *capability* remota ([`capabilities/apple-music.json`](src-tauri/capabilities/apple-music.json)) deja a `https://music.apple.com` llamar **solo** a ese comando.
+7. **Sonando ahora.** `shell.js` escucha los eventos `playing`/`pause`/`ended` de los elementos de audio de la página (Apple Music usa más de uno, así que suena si *cualquiera* suena) y los cambios de `navigator.mediaSession.metadata`. Cuando algo cambia, llama al comando `now_playing` por la IPC de Tauri. Una *capability* remota ([`capabilities/apple-music.json`](src-tauri/capabilities/apple-music.json)) deja a `https://music.apple.com` llamar **solo** a tres comandos: ese, `window_ctl` (botones de la ventana) y `pins` (la lista de Destacar).
 8. **Widget.** El hilo `rg-overlay` lo dibuja con Direct2D sobre un mapa de bits en memoria y lo pone en pantalla con `UpdateLayeredWindow` (transparencia por píxel). La ventana es "propiedad" de la barra de tareas (`Shell_TrayWnd`), así que siempre queda encima de ella. Cada segundo, mientras está visible, comprueba la posición de la barra y si hay algo a pantalla completa.
 9. **Barras.** El hilo `rg-audio` captura con *process loopback* (WASAPI) el árbol de procesos del navegador de WebView2, cuyo PID se pide con `ICoreWebView2.BrowserProcessId` porque Windows no lo cuenta dentro del árbol de `musicrg.exe`. En Windows anterior a la build 20348 cae al loopback de la salida por defecto. Cada ~33 ms aplica una ventana Hann y una FFT de 1024 puntos, agrupa en 14 bandas logarítmicas (50 Hz – 14 kHz) y deja los niveles en atómicos que el widget lee al pintar.
 10. **Bloq Mayús.** El widget se registra para Raw Input de teclado en modo *sink*. Al soltar Bloq Mayús espera 30 ms a que Windows actualice el conmutador, lee `GetKeyState(VK_CAPITAL)` y enseña el aviso.
@@ -305,7 +336,7 @@ RGTools/
    │  ├─ theme.css           # Tema que se inyecta en music.apple.com
    │  └─ shell.js            # Script de página: CSS, modo reposo, controles
    ├─ capabilities/
-   │  └─ apple-music.json    # music.apple.com solo puede llamar a now_playing
+   │  └─ apple-music.json    # music.apple.com solo puede llamar a now_playing, window_ctl y pins
    ├─ tap/                   # DLL de Taskbar background (se carga en Explorer; la compila build.rs)
    └─ src/
       ├─ main.rs             # Ventana del reproductor y comandos de la página
@@ -468,6 +499,11 @@ powershell -File scripts/publish.ps1
 | Ruta | Contenido |
 | --- | --- |
 | `%LOCALAPPDATA%\com.xraul.musicrg\` | Perfil de WebView2: cookies, sesión de Apple ID, caché. |
+| `%APPDATA%\MusicRG\settings.json.bak`, `.bad` | Copia de los últimos ajustes buenos y, si el archivo se dañó, el dañado. |
+| `%APPDATA%\MusicRG\ai.json` | Rutas y opciones de la IA local. |
+| `%LOCALAPPDATA%\MusicRG\search.idx` | Nombres de los archivos y carpetas de tus discos, para el buscador. |
+| `%LOCALAPPDATA%\MusicRG\vectors.idx` | Índice de la IA local: rutas y vectores, no el texto (solo si está instalada). |
+| `%LOCALAPPDATA%\MusicRG\logs\` | Registro de errores. Sin canciones, búsquedas ni nombres de archivos. |
 | `%APPDATA%\MusicRG\theme.css` | Tu tema personalizado (solo si lo creas). |
 | `%LOCALAPPDATA%\MusicRG\musicrg_tap.dll` | La DLL de Taskbar background, que Explorer carga (solo si eliges Clear o Blur). La instala el instalador junto a `musicrg.exe`. |
 | `%APPDATA%\MusicRG\settings.json` | Opciones de la bandeja (widget, aviso de Bloq Mayús, Keep PC awake, Screen care, Always on top...), la última lista de Pinned, los minutos que el buscador sigue listo (`search_awake_minutes`, de 1 a 240, o `"always"`), y `widget_offset` y `screen_off_minutes` si los pones. |
@@ -475,6 +511,9 @@ powershell -File scripts/publish.ps1
 Para **cerrar sesión del todo** o empezar de cero: sal de RG Tools desde la bandeja y borra `%LOCALAPPDATA%\com.xraul.musicrg\`. Desinstalar la app no borra estas carpetas.
 
 ## Problemas frecuentes
+
+**Algo falla y quiero saber qué.**
+Bandeja → **Open logs folder**. `rgtools.log` tiene los errores con su hora; si abres un issue, adjúntalo.
 
 **La ventana sale en blanco o la app no abre.**
 Falta WebView2 Runtime. Instálalo desde la página oficial de Microsoft («WebView2 Runtime Evergreen») o usa el instalador de RG Tools, que lo descarga.
