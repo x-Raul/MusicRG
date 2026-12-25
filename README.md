@@ -405,7 +405,7 @@ cd src-tauri; cargo test open_and_wait -- --ignored
 
 `volume_and_mute_reach_windows` comprueba de verdad que el volumen y el silencio llegan a Windows. Necesita dos apps sonando, `powershell.exe` y `python.exe` (por ejemplo, un `.wav` en bucle con `System.Media.SoundPlayer` y otro con `winsound`). Cambia el volumen de una y silencia la otra, lo vuelve a leer de Windows con una sesión nueva y deja todo como estaba.
 
-> El repositorio trae `package-lock.json` (npm) y la CI usa `npm install && npm run build`. Esos comandos también funcionan en local.
+> El repositorio trae `package-lock.json` (npm) y la CI usa `npm ci && npm run build`. Esos comandos también funcionan en local.
 
 ### Cambiar la versión
 
@@ -418,16 +418,18 @@ La versión está en dos sitios y conviene que coincidan:
 
 [`.github/workflows/build.yml`](.github/workflows/build.yml) se ejecuta en **cada push** y también a mano (*workflow_dispatch*), en `windows-latest`:
 
-1. Instala Node 22 y Rust estable, y cachea `src-tauri/target`.
-2. Ejecuta `npm install` y `npm run build`. Si existe el secret `TAURI_SIGNING_PRIVATE_KEY`, firma también el instalador (`.sig`).
-3. Sube `musicrg.exe` y el instalador como artefacto **`MusicRG-windows`**.
-4. Si el push es una **etiqueta `v*`** (por ejemplo `v0.2.0`), genera `latest.json` y crea una **GitHub Release** con el instalador, su `.sig` y `latest.json`. Falla si la etiqueta no coincide con la versión de `tauri.conf.json` o si falta la clave de firma.
+1. `check`: pasa las pruebas y clippy. Si fallan, no sigue.
+2. `build` (ramas): `npm ci` y `npm run build`, sin firma ni secretos, y sube `musicrg.exe` y el instalador como artefacto **`MusicRG-windows`**.
+3. `release-build` (solo **etiquetas `v*`**, por ejemplo `v0.2.0`): compila, firma el instalador (`.sig`) y genera `latest.json`. Es el único job que ve la clave. Falla si la etiqueta no coincide con la versión de `tauri.conf.json` o si falta la clave.
+4. `publish`: crea la **GitHub Release** con esos tres archivos. Es el único job que puede escribir en el repositorio.
+
+Las actions van fijadas por commit. Para subir una, cambia el hash y deja la versión en el comentario.
 
 ### Clave de firma del actualizador
 
-El par de claves se crea una sola vez con `tauri signer generate`. La privada vive **fuera del repo** (`%USERPROFILE%\.tauri\musicrg.key`) y en GitHub como secret:
+El par de claves se crea una sola vez con `tauri signer generate`. La privada vive **fuera del repo** (`%USERPROFILE%\.tauri\musicrg.key`) y en GitHub como secret del entorno `release`, que solo aceptan las etiquetas `v*`:
 
-- *Settings → Secrets and variables → Actions → New repository secret*
+- *Settings → Environments → release → Add environment secret*
 - `TAURI_SIGNING_PRIVATE_KEY` = el contenido de `musicrg.key`
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` = no hace falta crearlo (la clave no tiene contraseña)
 
