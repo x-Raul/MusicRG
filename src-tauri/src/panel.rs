@@ -2877,6 +2877,7 @@ fn fmt_ms(units: u32) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::{
         dial_angle, layout, slot, tab_at, tab_of, toggle_keys, visible, Item, Key, Tab, View, ITEMS, OCTAVES, PAD,

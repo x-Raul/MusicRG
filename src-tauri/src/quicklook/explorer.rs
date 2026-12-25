@@ -40,8 +40,6 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::qldbg;
-
 /// Lo que pide el ajuste (lo mira el hilo del gancho al nacer y al terminar).
 static WANT: AtomicBool = AtomicBool::new(false);
 /// Hay un hilo del gancho vivo (o naciendo).

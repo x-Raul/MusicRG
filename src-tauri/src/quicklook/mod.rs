@@ -12,10 +12,13 @@
 macro_rules! qldbg {
     ($($t:tt)*) => {
         #[cfg(debug_assertions)]
-        eprintln!("[ql {:>10}] {}", unsafe { windows::Win32::System::SystemInformation::GetTickCount() }, format!($($t)*));
+        {
+            // SAFETY: sin argumentos.
+            let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            eprintln!("[ql {tick:>10}] {}", format!($($t)*));
+        }
     };
 }
-pub(crate) use qldbg;
 
 pub mod explorer;
 mod preview;

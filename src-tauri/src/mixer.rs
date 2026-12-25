@@ -590,7 +590,9 @@ fn ambient(bgra: &[u8], px: usize) -> Vec<u8> {
             }
         }
         let area = ((x1 - x0) * (y1 - y0)) as f32;
-        cell.iter_mut().for_each(|v| *v /= area);
+        for v in cell.iter_mut() {
+            *v /= area;
+        }
     }
     // Media de cada celda con sus vecinas, unas cuantas veces.
     for _ in 0..4 {
@@ -2520,7 +2522,7 @@ impl Ui {
         }
         if hot > 0.01 {
             let disc = circle(cx, cy, 13.0 + 3.0 * hot - 1.5 * down);
-            self.rt.FillEllipse(&disc, self.color(rgba(WHITE, 0.1 * hot)));
+            self.rt.FillEllipse(&raw const disc, self.color(rgba(WHITE, 0.1 * hot)));
         }
         if focused {
             self.rt.DrawEllipse(&circle(cx, cy, 17.0), self.color(rgb(HI)), 1.5, None);

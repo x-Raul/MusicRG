@@ -45,7 +45,6 @@ use windows_numerics::Matrix3x2;
 
 use super::preview::Host;
 use super::render::{self, Frame, Inbox, Kind, Loaded, Meta, Sink};
-use super::qldbg;
 use super::{ease_out, fit_in, lerp_rect, merge_list, step, window_rect, OnMove, Request, CLOSE_REQ, CLOSING, HWND_OPEN};
 
 /// Hay otra petición en `PENDING` (otro `open` con Quick Look abierto).

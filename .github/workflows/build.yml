@@ -9,7 +9,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Pruebas y clippy: si fallan, no se compila ni se publica nada.
+  check:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Pruebas
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
   windows:
+    needs: check
     runs-on: windows-latest
     permissions:
       contents: write

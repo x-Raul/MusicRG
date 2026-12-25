@@ -1483,6 +1483,7 @@ impl Widget {
     }
 
     /// Un fotograma. Devuelve `true` cuando el widget acaba de esconderse del todo.
+    #[allow(clippy::too_many_lines)]
     unsafe fn tick(&mut self, gfx: &Gfx, theme: &Theme, levels: &Levels) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
@@ -1745,7 +1746,6 @@ impl Widget {
         let (w, h) = (self.surf.w as f32, self.surf.h as f32);
         let fg = theme.fg();
         let rt = &self.surf.rt;
-        let brush = &self.surf.brush;
         rt.BeginDraw();
         // Casi transparente pero no del todo: así todo el botón recibe clics.
         rt.Clear(Some(&rgba(0, 1.0 / 255.0)));
@@ -2754,6 +2754,7 @@ mod seek_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod shots {
     use super::*;
 
@@ -2793,7 +2794,7 @@ mod shots {
                 let mut w = Widget::new(HWND::default(), &gfx).unwrap();
                 w.style = style;
                 w.idle = idle;
-                w.press = (ms > 0).then(|| Instant::now() - Duration::from_millis(ms));
+                w.press = if ms > 0 { Instant::now().checked_sub(Duration::from_millis(ms)) } else { None };
                 w.np = NowPlaying {
                     playing: true,
                     title: "Song title".into(),
