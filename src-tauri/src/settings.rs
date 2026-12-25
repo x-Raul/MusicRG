@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -424,8 +424,53 @@ fn path(dir: &std::path::Path) -> PathBuf {
     dir.join("MusicRG").join("settings.json")
 }
 
+/// Un ajuste se cambia leyendo, tocando y escribiendo el archivo entero: de
+/// uno en uno, que se guarda desde varios hilos.
+static WRITE: Mutex<()> = Mutex::new(());
+
+/// Lo que hay en el disco.
+enum Disk {
+    Missing,
+    Good(Value),
+    /// Está, pero no es un objeto JSON (cortado, o mal editado a mano).
+    Damaged,
+    /// Está, pero ahora no se puede leer (bloqueado, sin permiso).
+    Unreadable,
+}
+
+fn read_disk(file: &std::path::Path) -> Disk {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Disk::Missing,
+        Err(_) => return Disk::Unreadable,
+    };
+    // PowerShell y algunos editores ponen un BOM que `serde_json` no admite.
+    let text = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    match serde_json::from_slice::<Value>(text) {
+        Ok(v) if v.is_object() => Disk::Good(v),
+        _ => Disk::Damaged,
+    }
+}
+
+/// La copia de la última versión buena, junto al original.
+fn backup(file: &std::path::Path) -> PathBuf {
+    file.with_extension("json.bak")
+}
+
+fn read_backup(file: &std::path::Path) -> Option<Value> {
+    match read_disk(&backup(file)) {
+        Disk::Good(v) => Some(v),
+        _ => None,
+    }
+}
+
 fn read(dir: &std::path::Path) -> Value {
-    std::fs::read_to_string(path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+    let file = path(dir);
+    match read_disk(&file) {
+        Disk::Good(v) => v,
+        Disk::Missing => Value::Null,
+        Disk::Damaged | Disk::Unreadable => read_backup(&file).unwrap_or(Value::Null),
+    }
 }
 
 pub fn load(dir: &std::path::Path) -> Settings {
@@ -558,18 +603,40 @@ pub fn save_pins(dir: &std::path::Path, names: &[String]) {
 }
 
 fn update(dir: &std::path::Path, f: impl FnOnce(&mut Value)) {
-    let mut v = read(dir);
-    if !v.is_object() {
-        v = json!({});
-    }
+    let _one = crate::lock::lock(&WRITE);
+    let file = path(dir);
+    let mut v = match read_disk(&file) {
+        Disk::Good(v) => v,
+        Disk::Missing => json!({}),
+        Disk::Damaged => {
+            // El dañado se aparta para poder rescatar algo a mano.
+            let _ = std::fs::copy(&file, file.with_extension("json.bad"));
+            read_backup(&file).unwrap_or_else(|| json!({}))
+        }
+        // No se sabe qué hay: mejor no guardar este cambio que borrar el resto.
+        Disk::Unreadable => return,
+    };
     f(&mut v);
-    let p = path(dir);
-    if let Some(parent) = p.parent() {
+    if let Some(parent) = file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(&v) {
-        let _ = std::fs::write(p, text);
+        if write_whole(&file, text.as_bytes()).is_ok() {
+            let _ = std::fs::copy(&file, backup(&file));
+        }
     }
+}
+
+/// Primero a un temporal y luego se cambia por el bueno: un corte a medias
+/// no deja el archivo cortado.
+fn write_whole(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = file.with_extension("json.tmp");
+    let mut t = std::fs::File::create(&tmp)?;
+    t.write_all(bytes)?;
+    t.sync_all()?;
+    drop(t);
+    std::fs::rename(&tmp, file)
 }
 
 #[cfg(test)]
@@ -688,6 +755,61 @@ mod tests {
         assert_eq!(from_json(&json!({ "timer_resolution": true })).timer, TimerMode::Always);
         assert_eq!(from_json(&json!({ "timer_resolution": false })).timer, TimerMode::Off);
         assert_eq!(from_json(&json!({ "timer_resolution": true, "timer_mode": "off" })).timer, TimerMode::Off);
+    }
+
+    /// Carpeta de configuración vacía y propia de cada prueba.
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("musicrg-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir.join("MusicRG"));
+        dir
+    }
+
+    #[test]
+    fn damaged_file_recovers_from_the_backup() {
+        let dir = temp_dir("damaged");
+        super::save_custom_url(&dir, "https://tidal.com/");
+        let _ = std::fs::write(super::path(&dir), "{ \"custom_url\": ");
+        assert_eq!(super::load_custom_url(&dir).as_deref(), Some("https://tidal.com/"));
+        super::save_pins(&dir, &["B".into()]);
+        assert_eq!(super::load_custom_url(&dir).as_deref(), Some("https://tidal.com/"));
+        assert_eq!(super::load_pins(&dir), ["B"]);
+        assert!(super::path(&dir).with_extension("json.bad").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bom_is_not_damage() {
+        let dir = temp_dir("bom");
+        let _ = std::fs::write(super::path(&dir), b"\xef\xbb\xbf{ \"widget_offset\": 200 }");
+        super::save_pins(&dir, &["A".into()]);
+        assert_eq!(super::read(&dir)["widget_offset"], 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_overwritten() {
+        let dir = temp_dir("unreadable");
+        // Una carpeta con ese nombre: existe y no se puede leer como archivo.
+        let _ = std::fs::create_dir_all(super::path(&dir));
+        super::save_pins(&dir, &["A".into()]);
+        assert!(super::path(&dir).is_dir());
+        assert!(!super::path(&dir).with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_from_several_threads_all_stay() {
+        let dir = temp_dir("threads");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let dir = &dir;
+                s.spawn(move || super::update(dir, |v| v[format!("k{i}")] = json!(i)));
+            }
+        });
+        let v = super::read(&dir);
+        assert!((0..8).all(|i| v[format!("k{i}")] == i), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
