@@ -221,7 +221,7 @@ La primera versión con actualizador hay que instalarla a mano. A partir de ahí
 
 ## Personalizar el diseño
 
-El color de acento de toda la app (mezclador, widget, ajustes, buscador y reproductor) se elige en **Settings… → Widget → Accent color**: rojo (por defecto), naranja, amarillo, verde, azul, morado, rosa o el de Windows. Se guarda en `settings.json` (`"accent"`). Los estilos Dynamic y Pro siguen usando los colores de la carátula.
+El color de acento de toda la app (mezclador, widget, ajustes, buscador y reproductor) se elige en **Settings… → Widget → Accent color**: rojo (por defecto), naranja, amarillo, verde, azul, morado, rosa, el de Windows o el de la canción (**Song**, la nota musical: toma el color de la carátula de lo que suena y cambia con cada canción; si la carátula es gris, rojo). Se guarda en `settings.json` (`"accent"`). Los estilos Dynamic y Pro siguen usando los colores de la carátula.
 
 Para cambiar más cosas del reproductor, sin recompilar nada:
 

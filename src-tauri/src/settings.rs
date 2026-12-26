@@ -108,6 +108,8 @@ impl WidgetStyle {
 static ACTIVE_ACCENT: AtomicU32 = AtomicU32::new(Accent::DEFAULT_RGB);
 /// Posición en `Accent::ALL` del elegido.
 static ACCENT_PICK: AtomicU32 = AtomicU32::new(0);
+/// Color de la última canción con carátula (0xRRGGBB), para `Accent::Song`.
+static SONG_RGB: AtomicU32 = AtomicU32::new(Accent::DEFAULT_RGB);
 
 /// El color de acento de la app (0xRRGGBB), para pintar sobre fondo oscuro.
 pub fn accent() -> u32 {
@@ -128,11 +130,22 @@ pub enum Accent {
     Pink,
     /// El que tenga puesto Windows.
     Windows,
+    /// El de la carátula de lo que suena, como la barra de música.
+    Song,
 }
 
 impl Accent {
-    pub const ALL: [Self; 8] =
-        [Self::Red, Self::Orange, Self::Yellow, Self::Green, Self::Blue, Self::Purple, Self::Pink, Self::Windows];
+    pub const ALL: [Self; 9] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+        Self::Windows,
+        Self::Song,
+    ];
     const DEFAULT_RGB: u32 = 0x00ff_4d6d;
 
     pub fn key(self) -> &'static str {
@@ -145,6 +158,7 @@ impl Accent {
             Self::Purple => "purple",
             Self::Pink => "pink",
             Self::Windows => "windows",
+            Self::Song => "song",
         }
     }
 
@@ -159,6 +173,7 @@ impl Accent {
             Self::Purple => 0x00a6_78ff,
             Self::Pink => 0x00ff_6ac1,
             Self::Windows => crate::overlay::windows_accent(false),
+            Self::Song => SONG_RGB.load(Ordering::Relaxed),
         }
     }
 
@@ -172,6 +187,17 @@ impl Accent {
         let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);
         ACCENT_PICK.store(i as u32, Ordering::Relaxed);
         ACTIVE_ACCENT.store(self.rgb(), Ordering::Relaxed);
+    }
+
+    /// Anota el color de la canción (`None`: carátula gris, el rojo por
+    /// defecto). `true` si con eso cambió el acento de la app.
+    pub fn set_song(c: Option<u32>) -> bool {
+        SONG_RGB.store(c.unwrap_or(Self::DEFAULT_RGB), Ordering::Relaxed);
+        if Self::active() != Self::Song {
+            return false;
+        }
+        let new = Self::Song.rgb();
+        ACTIVE_ACCENT.swap(new, Ordering::Relaxed) != new
     }
 }
 
@@ -701,6 +727,23 @@ mod tests {
         assert_eq!(css_hex(Accent::Red.rgb()), "#ff4d6d");
         // El rojo por defecto es el que trae el tema de la página.
         assert!(include_str!("../inject/theme.css").contains("--rg-accent: #ff4d6d;"));
+    }
+
+    #[test]
+    fn song_accent_follows_the_cover_only_when_picked() {
+        Accent::Green.activate();
+        assert!(!Accent::set_song(Some(0x0012_3456)));
+        assert_eq!(super::accent(), Accent::Green.rgb());
+        // Al elegirlo toma ya el color de lo que suena.
+        Accent::Song.activate();
+        assert_eq!(super::accent(), 0x0012_3456);
+        assert!(!Accent::set_song(Some(0x0012_3456)));
+        assert!(Accent::set_song(Some(0x0065_4321)));
+        assert_eq!(super::accent(), 0x0065_4321);
+        // Carátula gris: el rojo por defecto.
+        assert!(Accent::set_song(None));
+        assert_eq!(super::accent(), Accent::Red.rgb());
+        Accent::Red.activate();
     }
 
     #[test]

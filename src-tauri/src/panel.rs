@@ -460,7 +460,7 @@ impl Pick {
             Self::Awake => &["Always", "5 min", "10 min", "15 min", "30 min", "60 min"],
             Self::FreeIdle => &["Off", "Instant", "5 min", "10 min", "15 min", "30 min", "60 min"],
             // En el orden de `Accent::ALL`.
-            Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows"],
+            Self::Accent => &["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Windows", "Song"],
         }
     }
 }
@@ -2226,8 +2226,8 @@ impl Ui {
         }
     }
 
-    /// Muestra de un acento centrada en (`cx`, `cy`): un círculo de su color o,
-    /// el de Windows, sus cuatro cuadros. `k`: 0 = en reposo, 1 = elegido.
+    /// Muestra de un acento centrada en (`cx`, `cy`): un círculo de su color;
+    /// el de Windows, sus cuatro cuadros; el de la canción, una nota. `k`: 0 = en reposo, 1 = elegido.
     unsafe fn swatch(&self, a: Accent, cx: f32, cy: f32, k: f32) {
         let c = rgba(a.rgb(), 0.75 + 0.25 * k);
         let r = 4.5 + k;
@@ -2237,6 +2237,9 @@ impl Ui {
                 let h = r / 2.0;
                 self.rt.FillRectangle(&rect(x - h, y - h, x + h, y + h), self.color(c));
             }
+        } else if a == Accent::Song {
+            let side = 2.0 * r + 3.0;
+            self.icon_at(IC_MUSIC, cx - side / 2.0, cy - side / 2.0, side, c);
         } else {
             self.rt.FillEllipse(&circle(cx, cy, r), self.color(c));
         }
@@ -2355,6 +2358,9 @@ impl Ui {
             (Pick::Style, 1) => "Cover colors and five waves; Ctrl + wheel on the widget".into(),
             (Pick::Accent, i) if Accent::ALL.get(i) == Some(&Accent::Windows) => {
                 "Follows Windows, across the whole app".into()
+            }
+            (Pick::Accent, i) if Accent::ALL.get(i) == Some(&Accent::Song) => {
+                "Follows the song's cover, across the whole app".into()
             }
             (Pick::Accent, i) => format!("{}, across the whole app", pick.labels()[i]),
             (Pick::Style, _) => "One UI 9 layered waves; Ctrl + wheel on the widget".into(),

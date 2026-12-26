@@ -16,7 +16,7 @@
 
   // Color de acento elegido en los ajustes. Cambia el del tema (la primera
   // regla), así el theme.css del usuario, que va después, sigue mandando. Se
-  // guarda para las recargas junto al valor con el que se creó la ventana.
+  // guarda para las recargas junto a la marca de esta ventana (color@momento).
   const BAKED_ACCENT = __RG_ACCENT__;
   const paintAccent = (c) => {
     const rule = sheet && [...sheet.cssRules].find((r) => r.style && r.style.getPropertyValue("--rg-accent"));

@@ -385,6 +385,9 @@ fn build_player(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error
         }
         Err(_) => theme,
     };
+    // Distinto en cada ventana: el acento que guarda la página solo vale para
+    // sus recargas, no para una ventana creada después con otro color.
+    let born = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis());
     // Reproductor apagado (Off): ni ventana ni procesos de WebView2.
     let Some(url) = player::url(app) else { return Ok(()) };
     let scripts = player::scripts(&url);
@@ -403,7 +406,7 @@ fn build_player(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error
             &SHELL_JS
                 .replace("__RG_CSS__", &serde_json::to_string(&css)?)
                 .replace("__RG_DYNAMIC__", &style)
-                .replace("__RG_ACCENT__", &format!("\"{accent}\"")),
+                .replace("__RG_ACCENT__", &format!("\"{accent}@{born}\"")),
         );
         builder = builder.decorations(false);
     }

@@ -530,7 +530,19 @@ impl State {
                     self.widget.flat = on;
                     self.widget.dirty = true;
                 }
-                Cmd::Art(url, px, size) => self.widget.set_art(&url, &px, size),
+                Cmd::Art(url, px, size) => {
+                    if url == self.widget.art_url {
+                        // El tono de la barra, para el acento "Song". Hasta que
+                        // llega la carátula sigue el anterior, sin parpadeos.
+                        let song = art::palette(&px).map(|(c, _)| art::readable(c, false));
+                        if Accent::set_song(song) {
+                            self.theme = Theme::read();
+                            crate::media::page_accent();
+                            crate::panel::refresh();
+                        }
+                    }
+                    self.widget.set_art(&url, &px, size);
+                }
                 Cmd::Style(style) => self.widget.set_style(style),
                 Cmd::Accent => {
                     self.theme = Theme::read();
